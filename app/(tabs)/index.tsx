@@ -41,6 +41,8 @@ import { pickTodayAction } from "../../lib/todayActionEngine";
 import { getTodayActionStatus } from "../../lib/todayActionStore";
 import { runWeeklyAutoCoach } from "../../lib/autoCoachPlan";
 import { runWeeklyCalorieCoach } from "../../lib/autoCalorieCoach";
+import GoalsCard from "../../components/home/GoalsCard";
+import KIcon from "../../components/ui/KIcon";
 
 const SECTION_LABELS: Record<string, string> = {
   morning:      'Morning Briefing',
@@ -48,6 +50,7 @@ const SECTION_LABELS: Record<string, string> = {
   bodyscan:     'Body Scan',
   readiness:    'Readiness',
   today:        'Today',
+  goals:        'Goals & Money',
   habits:       'Habits',
   week:         'This Week',
   water:        'Water',
@@ -55,15 +58,20 @@ const SECTION_LABELS: Record<string, string> = {
   coachbrain:   'Coach Brain',
   coach:        'AI Trainer',
 };
-const DEFAULT_ORDER = ['coachbrain', 'coach', 'today', 'week', 'water', 'review', 'readiness', 'morning', 'bodyscan', 'achievements', 'habits'];
+const DEFAULT_ORDER = ['coachbrain', 'coach', 'today', 'goals', 'week', 'water', 'review', 'readiness', 'morning', 'bodyscan', 'achievements', 'habits'];
 const ORDER_KEY = 'kirox_dash_order_v1';
 
 function normaliseDashOrder(saved: string[] = []) {
   const input = Array.isArray(saved) ? saved : [];
   const known = new Set(DEFAULT_ORDER);
   const base = input.filter((key) => known.has(key));
-  DEFAULT_ORDER.forEach((key) => {
-    if (!base.includes(key)) base.push(key);
+  // New sections slot in after the section they follow by default, not at the very end
+  DEFAULT_ORDER.forEach((key, idx) => {
+    if (base.includes(key)) return;
+    const prev = DEFAULT_ORDER[idx - 1];
+    const at = prev ? base.indexOf(prev) : -1;
+    if (at >= 0) base.splice(at + 1, 0, key);
+    else base.push(key);
   });
   return base;
 }
@@ -285,17 +293,18 @@ function extractAlarms(raw: any) {
 }
 
 function getWeatherEmoji(code?: number) {
-  if (code == null) return '🌡️';
-  if (code === 0) return '☀️';
-  if (code <= 2) return '⛅';
-  if (code === 3) return '☁️';
-  if (code <= 49) return '🌫️';
-  if (code <= 69) return '🌧️';
-  if (code <= 79) return '❄️';
-  if (code <= 82) return '🌧️';
-  if (code <= 86) return '🌨️';
-  if (code <= 99) return '⛈️';
-  return '🌡️';
+  // Ionicons names (rendered with KIcon) — a consistent line style instead of emoji
+  if (code == null) return 'thermometer-outline';
+  if (code === 0) return 'sunny-outline';
+  if (code <= 2) return 'partly-sunny-outline';
+  if (code === 3) return 'cloud-outline';
+  if (code <= 49) return 'cloudy-outline';
+  if (code <= 69) return 'rainy-outline';
+  if (code <= 79) return 'snow-outline';
+  if (code <= 82) return 'rainy-outline';
+  if (code <= 86) return 'snow-outline';
+  if (code <= 99) return 'thunderstorm-outline';
+  return 'thermometer-outline';
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
@@ -321,7 +330,9 @@ function StatTile({ label, value, sub, progress, color, onPress, noProgress }: a
       />
       <View style={[tile.colorStrip, { backgroundColor: color }]} />
       <Text style={[tile.label, { color: theme.muted }]}>{label}</Text>
-      <Text style={[tile.value, { color: color }]}>{value}</Text>
+      {typeof value === 'string' && /^[a-z-]+-outline$/.test(value)
+        ? <KIcon name={value} size={24} color={color} style={{ marginVertical: 2 }} />
+        : <Text style={[tile.value, { color: color }]}>{value}</Text>}
       <Text style={[tile.sub, { color: theme.subtle }]}>{sub}</Text>
       {!noProgress && (
         <View style={[tile.bar, { backgroundColor: color + "20" }]}>
@@ -624,7 +635,7 @@ export default function DashboardScreen() {
             <Text style={s.date}>{formatDate()}</Text>
             {(weather || weatherLoading) && (
               <TouchableOpacity onPress={loadWeather} activeOpacity={0.7} style={{ flexDirection: 'row', alignItems: 'center', gap: 5, marginTop: 5 }}>
-                <Text style={{ fontSize: 14 }}>{getWeatherEmoji(weather?.current?.weathercode)}</Text>
+                <KIcon name={getWeatherEmoji(weather?.current?.weathercode)} size={15} color={theme.muted} />
                 <Text style={[s.weatherInline, { color: theme.muted }]}>
                   {weatherLoading ? 'Updating…' : `${Math.round(weather?.current?.temperature_2m ?? 0)}° · ${weatherLocation}`}
                 </Text>
@@ -906,6 +917,8 @@ export default function DashboardScreen() {
               );
             }
 
+            case 'goals': return <GoalsCard key="goals" />;
+
             case 'morning': return (
               <TouchableOpacity
                 key="morning"
@@ -921,7 +934,7 @@ export default function DashboardScreen() {
                 />
                 <View style={s.featureRow}>
                   <View style={[s.featureIconBubble, { backgroundColor: theme.accent + '22', borderColor: theme.accent + '44' }]}>
-                    <Text style={s.featureEmoji}>🌅</Text>
+                    <KIcon name="sunny-outline" size={26} color={theme.accent} />
                   </View>
                   <View style={{ flex: 1 }}>
                     <Text style={[s.featureLabel, { color: theme.accent }]}>MORNING BRIEFING</Text>
@@ -961,7 +974,7 @@ export default function DashboardScreen() {
                 />
                 <View style={s.featureRow}>
                   <View style={[s.featureIconBubble, { backgroundColor: (theme.purple || theme.accent) + '20', borderColor: (theme.purple || theme.accent) + '44' }]}>
-                    <Text style={s.featureEmoji}>📊</Text>
+                    <KIcon name="stats-chart-outline" size={26} color={theme.purple || theme.accent} />
                   </View>
                   <View style={{ flex: 1 }}>
                     <Text style={[s.featureLabel, { color: theme.purple || theme.accent }]}>WEEKLY REVIEW</Text>
@@ -1003,7 +1016,7 @@ export default function DashboardScreen() {
                 />
                 <View style={[s.featureRow, { marginBottom: 0 }]}>
                   <View style={[s.featureIconBubble, { backgroundColor: theme.green + '20', borderColor: theme.green + '40' }]}>
-                    <Text style={s.featureEmoji}>🔬</Text>
+                    <KIcon name="body-outline" size={26} color={theme.green} />
                   </View>
                   <View style={{ flex: 1 }}>
                     <Text style={[s.featureLabel, { color: theme.green }]}>BODY SCAN</Text>
@@ -1045,7 +1058,7 @@ export default function DashboardScreen() {
                   <View style={s.breakdownRow}>
                     {breakdown.map(item => (
                       <View key={item.key} style={s.breakdownItem}>
-                        <Text style={s.breakdownIcon}>{item.icon}</Text>
+                        <KIcon name={item.icon} size={16} color={theme.muted} />
                         <View style={[s.breakdownBar, { backgroundColor: theme.cardInner }]}>
                           <View style={{ width: `${Math.round((item.score / 20) * 100)}%` as any, height: '100%', backgroundColor: rColor + 'aa', borderRadius: 2 }} />
                         </View>
@@ -1088,7 +1101,7 @@ export default function DashboardScreen() {
                 sectionPrefs.showWorkout   && <StatTile key="wrk" label="Workout" value={snap.todaySession ? String(snap.todaySession.label || "Session").slice(0, 9) : "Rest"} sub={snap.todaySession ? `${snap.todaySession.exercises?.length ?? 0} exercises` : snap.lastWorkoutDays != null ? `Last: ${snap.lastWorkoutDays}d ago` : "Ready to start!"} progress={null} color={theme.green} noProgress onPress={() => router.push("/(tabs)/workout")} />,
                 sectionPrefs.showHabits    && <StatTile key="hab" label="Habits" value={habits.length > 0 ? `${habits.filter(isDoneToday).length}/${habits.length}` : "—"} sub="done today" progress={habits.length > 0 ? habits.filter(isDoneToday).length / habits.length : null} color={theme.purple} noProgress={habits.length === 0} onPress={() => router.push("/lifestyle")} />,
                 <StatTile key="tsk" label="Tasks" value={String(snap.openTodoCount + snap.manualTasksCount)} sub="open today" progress={null} color={theme.pink} noProgress onPress={() => router.push("/calendar")} />,
-                <StatTile key="lvc" label="Live Coach" value="🎙" sub="Hands-free coaching" progress={null} color={theme.purple} noProgress onPress={() => router.push("/livecoach")} />,
+                <StatTile key="lvc" label="Live Coach" value="mic-outline" sub="Hands-free coaching" progress={null} color={theme.purple} noProgress onPress={() => router.push("/livecoach")} />,
               ].filter(Boolean) as React.ReactElement[];
               const tileRows: React.ReactElement[][] = [];
               for (let i = 0; i < todayTiles.length; i += 2) tileRows.push(todayTiles.slice(i, i + 2));
@@ -1156,7 +1169,10 @@ export default function DashboardScreen() {
                             })
                           }
                         >
-                          <Text style={{ color: theme.accent, fontWeight: "900", fontSize: 13 }}>🎙 Live Coach</Text>
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                            <KIcon name="mic-outline" size={15} color={theme.accent} />
+                            <Text style={{ color: theme.accent, fontWeight: "900", fontSize: 13 }}>Live Coach</Text>
+                          </View>
                         </TouchableOpacity>
                       </View>
                     </View>
@@ -1182,7 +1198,7 @@ export default function DashboardScreen() {
                         <View style={[s.habitIcon, { backgroundColor: h.color + "22" }]}><Text style={{ fontSize: 18 }}>{h.icon}</Text></View>
                         <View style={{ flex: 1 }}>
                           <Text style={[s.habitName, { color: done ? theme.subtle : theme.text, textDecorationLine: done ? "line-through" : "none" }]}>{h.name}</Text>
-                          {streak > 0 && <Text style={[s.habitStreak, { color: h.color }]}>🔥 {streak} day streak</Text>}
+                          {streak > 0 && <Text style={[s.habitStreak, { color: h.color }]}>{streak} day streak</Text>}
                         </View>
                         <View style={[s.habitCheck, { borderColor: done ? h.color : theme.border, backgroundColor: done ? h.color : "transparent" }]}>
                           {done && <Text style={s.habitCheckMark}>✓</Text>}

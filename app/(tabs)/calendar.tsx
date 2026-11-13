@@ -50,6 +50,7 @@ import {
 } from '../../lib/sharedItemsStore';
 import { getCurrentUserId } from '../../lib/threadsStore';
 import { syncTodoReminders } from '../../lib/plannerReminders';
+import KIcon from '../../components/ui/KIcon';
 
 // ── Semantic / non-theme colours ──────────────────────────────────────────────
 const GREEN  = '#22c55e';
@@ -434,7 +435,7 @@ function EventCard({icon,color,title,time,sub,badge,onPress,onToggleDone,done=fa
   const Inner = (
     <View style={[ev.card, {borderLeftColor:color}, done && ev.cardDone]}>
       <View style={[ev.iconWrap, {backgroundColor:color+(done?'1A':'30')}]}>
-        <Text style={ev.iconText}>{icon}</Text>
+        <KIcon name={icon} size={19} color={done ? theme.muted : color} />
       </View>
       <View style={ev.body}>
         <Text style={[ev.title, done && ev.titleDone]} numberOfLines={2}>{title}</Text>
@@ -603,12 +604,13 @@ function ItemSheet({ visible, mode, editItem, initialDateKey, todayKey, onClose,
               {/* Header */}
               <View style={sh.titleRow}>
                 <View style={[sh.modeIconWrap,{backgroundColor:cfg.color+'22'}]}>
-                  <Text style={sh.modeIcon}>{cfg.icon}</Text>
+                  <KIcon name={cfg.icon} size={22} color={cfg.color} />
                 </View>
                 <View style={{flex:1}}>
                   <Text style={sh.modeTitle}>{isEdit?`Edit ${cfg.label}`:`New ${cfg.label}`}</Text>
                   <TouchableOpacity onPress={()=>setDatePicking(v=>!v)} style={sh.datePickerRow} activeOpacity={0.7}>
-                    <Text style={sh.dateLabel}>📅 {dateDisplay}</Text>
+                    <KIcon name="calendar-outline" size={14} color={theme.muted} />
+                    <Text style={sh.dateLabel}>{dateDisplay}</Text>
                     <Text style={sh.dateArrow}>{datePicking?'▲':'▼'}</Text>
                   </TouchableOpacity>
                 </View>
@@ -707,7 +709,7 @@ function ItemSheet({ visible, mode, editItem, initialDateKey, todayKey, onClose,
                   onPress={() => setSyncToDevice(v => !v)}
                   activeOpacity={0.7}
                 >
-                  <Text style={[sh.chipText, syncToDevice && sh.chipTextActive]}>📅 Add to device calendar</Text>
+                  <Text style={[sh.chipText, syncToDevice && sh.chipTextActive]}>Add to device calendar</Text>
                 </TouchableOpacity>
               )}
 
@@ -930,7 +932,10 @@ function SelectedDayPanel({ dateKey, todos, workouts, cardios, sharedItems, habi
                 }}
                 activeOpacity={0.85}
               >
-                <Text style={[sp.plannedBtnText, { color: theme.accent }]}>🎙 Live Coach</Text>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <KIcon name="mic-outline" size={15} color={theme.accent} />
+                  <Text style={[sp.plannedBtnText, { color: theme.accent }]}>Live Coach</Text>
+                </View>
               </TouchableOpacity>
             </View>
           ) : (
@@ -1127,7 +1132,12 @@ function SelectedDayPanel({ dateKey, todos, workouts, cardios, sharedItems, habi
                 <Text style={[sp.habitName, { color: done ? theme.muted : theme.text, textDecorationLine: done ? 'line-through' as const : 'none' }]} numberOfLines={1}>
                   {h.name}
                 </Text>
-                {streak > 0 && <Text style={[sp.habitStreak, { color: h.color }]}>🔥{streak}</Text>}
+                {streak > 0 && (
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
+                    <KIcon name="flame-outline" size={12} color={h.color} />
+                    <Text style={[sp.habitStreak, { color: h.color }]}>{streak}</Text>
+                  </View>
+                )}
                 {done && <Text style={[sp.habitDoneBadge, { color: h.color }]}>✓</Text>}
               </View>
             );
@@ -1167,7 +1177,7 @@ function SpeedDial({ open, onToggle, onSelect }: {
           <TouchableOpacity key={o.mode} style={sd.option} onPress={()=>{ onToggle(); onSelect(o.mode); }} activeOpacity={0.85}>
             <Text style={[sd.optionLabel,{color:o.color}]}>{o.label}</Text>
             <View style={[sd.optionBtn,{backgroundColor:o.color, shadowColor:o.color}]}>
-              <Text style={sd.optionIcon}>{o.icon}</Text>
+              <KIcon name={o.icon} size={22} color="#fff" />
             </View>
           </TouchableOpacity>
         ))}
@@ -1659,7 +1669,13 @@ export default function Calendar() {
           </View>
         ) : (
           <View style={{ flexDirection:'row', alignItems:'center', gap:10 }}>
-            <Text style={s.screenTitle}>Planner</Text>
+            <View style={s.headerMonthWrap}>
+              {/* Month and year of the day in view, so you always know where you are */}
+              <Text style={s.headerMonthYear}>
+                {(() => { const [y, m] = selectedKey.split('-').map(Number); return new Date(y, m - 1, 1).toLocaleDateString(undefined, { month: 'long', year: 'numeric' }); })()}
+              </Text>
+              <Text style={s.screenTitle}>Planner</Text>
+            </View>
             {selectedKey !== todayKey && (
               <TouchableOpacity style={s.todayChip} onPress={goToToday} activeOpacity={0.75}>
                 <Text style={s.todayChipText}>Today</Text>
@@ -1674,9 +1690,13 @@ export default function Calendar() {
               style={[s.calBtn, deviceSync && s.calBtnOn]}
               activeOpacity={0.75}
             >
-              <Text style={[s.calBtnText, deviceSync && s.calBtnTextOn]}>📅</Text>
+              <KIcon name="sync-outline" size={16} color={deviceSync ? theme.accent : theme.muted} />
             </TouchableOpacity>
           )}
+          <TouchableOpacity onPress={()=>router.push('/goals')} style={[s.calBtn, { flexDirection:'row', alignItems:'center', gap:6 }]} activeOpacity={0.75}>
+            <KIcon name="flag-outline" size={15} color={theme.muted} />
+            <Text style={s.calBtnText}>Goals</Text>
+          </TouchableOpacity>
           <TouchableOpacity onPress={()=>setShowCalendar(v=>!v)} style={[s.calBtn, showCalendar&&s.calBtnOn]} activeOpacity={0.75}>
             <Text style={[s.calBtnText, showCalendar&&s.calBtnTextOn]}>{showCalendar ? 'List' : 'Calendar'}</Text>
           </TouchableOpacity>
@@ -1685,7 +1705,10 @@ export default function Calendar() {
       {!loading && overdueCount > 0 && !showCalendar && (
         <View style={s.overdueBanner}>
           <TouchableOpacity style={{ flex: 1 }} onPress={handleOverdueBannerPress} activeOpacity={0.78}>
-            <Text style={s.overdueText}>⚠️  {overdueCount} overdue task{overdueCount !== 1 ? 's' : ''} →</Text>
+            <View style={{ flexDirection:'row', alignItems:'center', gap:8 }}>
+              <KIcon name="alert-circle-outline" size={16} color={RED} />
+              <Text style={s.overdueText}>{overdueCount} overdue task{overdueCount !== 1 ? 's' : ''}</Text>
+            </View>
           </TouchableOpacity>
           <TouchableOpacity onPress={handleRollOverdue} activeOpacity={0.78} style={{ paddingHorizontal: 10, paddingVertical: 6, borderRadius: 10, borderWidth: 1, borderColor: RED + '77' }}>
             <Text style={[s.overdueText, { fontSize: 12 }]}>Move to today</Text>

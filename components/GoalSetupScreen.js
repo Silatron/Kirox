@@ -25,6 +25,7 @@ import {
 } from "../lib/goalEngine";
 import { loadWeightLog } from "../lib/weightStore";
 import { formatMoney, parseAmount, withBalanceUpdate } from "../lib/goalMath";
+import KIcon from "./ui/KIcon";
 
 function cleanText(value, fallback = "") {
   const text = String(value ?? "").trim();
@@ -57,14 +58,14 @@ function domainLabel(domain) {
 
 function domainIcon(domain) {
   switch (domain) {
-    case "health": return "🫀";
-    case "fitness": return "🏋️";
-    case "finance": return "💰";
-    case "project": return "🧱";
-    case "learning": return "📚";
-    case "business": return "🚀";
-    case "family": return "👨‍👩‍👦";
-    default: return "🎯";
+    case "health": return "heart-outline";
+    case "fitness": return "barbell-outline";
+    case "finance": return "wallet-outline";
+    case "project": return "construct-outline";
+    case "learning": return "book-outline";
+    case "business": return "briefcase-outline";
+    case "family": return "people-outline";
+    default: return "flag-outline";
   }
 }
 
@@ -151,7 +152,7 @@ function GoalCard({
     <View style={[styles.goalCard, isPrimary && styles.goalCardPrimary]}>
       <View style={styles.goalTopRow}>
         <View style={styles.goalIcon}>
-          <Text style={styles.goalIconText}>{domainIcon(goal.domain)}</Text>
+          <KIcon name={domainIcon(goal.domain)} size={22} color={theme.accent} />
         </View>
         <View style={{ flex: 1 }}>
           <View style={styles.goalTitleRow}>
@@ -403,11 +404,12 @@ function GoalEditorModal({ visible, goal, onClose, onSave, styles, theme }) {
                   return (
                     <TouchableOpacity
                       key={d}
-                      style={[styles.chip, active && styles.chipActive]}
+                      style={[styles.chip, active && styles.chipActive, { flexDirection: "row", alignItems: "center", gap: 6 }]}
                       onPress={() => pickDomain(d)}
                     >
+                      <KIcon name={domainIcon(d)} size={14} color={active ? theme.accent : theme.muted} />
                       <Text style={[styles.chipText, active && styles.chipTextActive]}>
-                        {domainIcon(d)} {domainLabel(d)}
+                        {domainLabel(d)}
                       </Text>
                     </TouchableOpacity>
                   );
@@ -1127,7 +1129,7 @@ export default function GoalSetupScreen({ onBack }) {
         </View>
         {goals.length === 0 ? (
           <View style={styles.emptyCard}>
-            <Text style={styles.emptyIcon}>🎯</Text>
+            <KIcon name="flag-outline" size={40} color={theme.accent} style={{ marginBottom: 10 }} />
             <Text style={styles.emptyTitle}>No goals yet</Text>
             <Text style={styles.emptyText}>
               Create your first goal and Kirox can start turning the app into a plan, not just a
