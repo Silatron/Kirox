@@ -1,0 +1,17 @@
+# EAS ignore - reduces upload size for builds
+node_modules/
+.git/
+dist/
+ios/
+android/
+*.apk
+*.aab
+*.log
+*.md
+.idea/
+expo_server_log*.txt
+server_log*.txt
+export_log.txt
+local_build_log.txt
+preview_build_log.txt
+Kirox_Gradelw_log.md

@@ -1,0 +1,80 @@
+# Learn more https://docs.github.com/en/get-started/getting-started-with-git/ignoring-files
+
+# dependencies
+node_modules/
+
+# Expo
+.expo/
+dist/
+web-build/
+expo-env.d.ts
+
+# Native
+.kotlin/
+*.orig.*
+*.jks
+*.p8
+*.p12
+*.key
+*.mobileprovision
+*.apk
+
+# Metro
+.metro-health-check*
+
+# debug
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+
+# macOS
+.DS_Store
+*.pem
+
+# local env files
+.env*.local
+
+# typescript
+*.tsbuildinfo
+
+app-example
+
+# generated native folders
+/ios
+/android
+.env
+.claude
+local.properties
+
+# Build artifacts
+*.apk
+*.aab
+builds/
+
+# Build/session logs and credential files
+*log*.txt
+*log*.md
+expo_creds.txt
+READY_FOR_STEVE.md
+
+# Claude Code workspace
+.claude/
+
+# Android Studio / build session files
+.idea/
+ANDROID_STUDIO_STATUS.md
+EMULATOR_READY.md
+EMULATOR_STATUS.md
+JAVA_ISSUE.md
+SDK_ISSUE.md
+STATUS_UPDATE.md
+TEST_PLAN.md
+
+# Local backups, scratch and code dumps
+_backup_*/
+_tmp*/
+_reanim/
+*.txt
+!requirements.txt
+_kirox_src.tgz
+start-expo.bat

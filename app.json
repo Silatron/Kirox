@@ -1,0 +1,103 @@
+{
+  "expo": {
+    "name": "kirox",
+    "slug": "kirox",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/images/icon.png",
+    "scheme": "kirox",
+    "userInterfaceStyle": "automatic",
+    "newArchEnabled": true,
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.silatron.kirox",
+      "infoPlist": {
+        "ITSAppUsesNonExemptEncryption": false,
+        "NSMicrophoneUsageDescription": "Kirox uses your microphone so you can talk to the AI companion with your voice.",
+        "NSSpeechRecognitionUsageDescription": "Kirox uses speech recognition to understand your voice commands and questions.",
+        "NSCalendarsUsageDescription": "Kirox reads your device calendar to show events alongside your plans, and can add items to your calendar.",
+        "NSLocationWhenInUseUsageDescription": "Kirox uses your location to track outdoor cardio sessions.",
+        "NSLocationAlwaysAndWhenInUseUsageDescription": "Kirox uses your location to continue tracking when the app is in the background.",
+        "UIBackgroundModes": [
+          "location",
+          "fetch"
+        ]
+      }
+    },
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#E6F4FE",
+        "foregroundImage": "./assets/images/android-icon-foreground.png",
+        "backgroundImage": "./assets/images/android-icon-background.png",
+        "monochromeImage": "./assets/images/android-icon-monochrome.png"
+      },
+      "edgeToEdgeEnabled": true,
+      "predictiveBackGestureEnabled": false,
+      "package": "com.silatron.kirox",
+      "permissions": [
+        "ACCESS_FINE_LOCATION",
+        "ACCESS_COARSE_LOCATION",
+        "ACCESS_BACKGROUND_LOCATION",
+        "FOREGROUND_SERVICE",
+        "FOREGROUND_SERVICE_LOCATION",
+        "RECORD_AUDIO",
+        "RECEIVE_BOOT_COMPLETED",
+        "READ_CALENDAR",
+        "WRITE_CALENDAR"
+      ]
+    },
+    "web": {
+      "output": "static",
+      "favicon": "./assets/images/favicon.png"
+    },
+    "plugins": [
+      "expo-calendar",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Kirox uses your camera to count reps, read the weight on the bar and coach your form during workouts."
+        }
+      ],
+      "expo-secure-store",
+      "@react-native-community/datetimepicker",
+      [
+        "expo-location",
+        {
+          "locationAlwaysAndWhenInUsePermission": "Kirox uses your location to track outdoor cardio sessions, including when the app is in the background.",
+          "locationAlwaysPermission": "Kirox needs background location to keep tracking your run when you lock your phone.",
+          "locationWhenInUsePermission": "Kirox uses your location to track outdoor cardio sessions.",
+          "isAndroidBackgroundLocationEnabled": true,
+          "isAndroidForegroundServiceEnabled": true
+        }
+      ],
+      "expo-task-manager",
+      "expo-router",
+      "expo-font",
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/images/icon.png",
+          "color": "#050509",
+          "sounds": [],
+          "defaultChannel": "alarm",
+          "androidMode": "default"
+        }
+      ],
+      [
+        "expo-speech-recognition",
+        {
+          "microphonePermission": "Kirox uses your microphone so you can talk to the AI companion with your voice.",
+          "speechRecognitionPermission": "Kirox uses speech recognition to understand your voice commands and questions."
+        }
+      ],
+      "expo-web-browser"
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "a85b7128-88ea-4194-8906-fcd3e10fb390"
+      },
+      "geminiKey": "proxy-via-supabase",
+      "GEMINI_API_KEY": "proxy-via-supabase"
+    }
+  }
+}

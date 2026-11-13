@@ -1,0 +1,183 @@
+/**
+ * poseCameraHtml.js
+ *
+ * Self-contained page run inside a WebView: phone camera + MediaPipe Pose
+ * Landmarker (WASM/GPU) + skeleton overlay. Posts JSON messages to React Native:
+ *   { type: "status", stage: "camera" | "model" | "ready" | "error", message, delegate }
+ *   { type: "pose", t, w, h, lm: [[x, y, z, visibility] × 33] | [] }
+ *   { type: "capture", id, base64, w, h } | { type: "capture", id, error }
+ * Accepts injected calls:
+ *   window.kxCapture(id, quality, maxWidth)
+ *   window.kxSetActive(bool)
+ */
+
+export const MEDIAPIPE_VERSION = "0.10.35";
+export const MEDIAPIPE_CDN = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MEDIAPIPE_VERSION}`;
+export const POSE_MODELS = {
+  lite: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task",
+  full: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task",
+};
+
+export function buildPoseCameraHtml({
+  facing = "back",
+  fps = 15,
+  model = "lite",
+  showSkeleton = true,
+  cdn = MEDIAPIPE_CDN,
+  modelUrl = null,
+} = {}) {
+  const config = {
+    facing: facing === "front" ? "user" : "environment",
+    fps: Math.max(5, Math.min(30, Number(fps) || 15)),
+    modelUrl: modelUrl || POSE_MODELS[model] || POSE_MODELS.lite,
+    cdn,
+    showSkeleton: !!showSkeleton,
+  };
+
+  return `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #000; overflow: hidden; }
+  #wrap { position: relative; width: 100%; height: 100%; }
+  video, canvas { position: absolute; left: 0; top: 0; width: 100%; height: 100%; object-fit: contain; }
+  #msg { position: absolute; left: 0; right: 0; bottom: 8px; text-align: center; color: #9fb3c8;
+         font: 600 12px -apple-system, Roboto, sans-serif; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <video id="video" playsinline muted autoplay></video>
+  <canvas id="overlay"></canvas>
+  <div id="msg">Starting camera…</div>
+</div>
+<script type="module">
+const CFG = ${JSON.stringify(config)};
+const video = document.getElementById("video");
+const overlay = document.getElementById("overlay");
+const ctx = overlay.getContext("2d");
+const msg = document.getElementById("msg");
+const grab = document.createElement("canvas");
+
+let landmarker = null;
+let active = true;
+let lastFrameAt = 0;
+let lastVideoTime = -1;
+let lastEmptyPostAt = 0;
+
+const post = (obj) => {
+  try { window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify(obj)); } catch (e) {}
+};
+const status = (stage, message, extra) => {
+  msg.textContent = stage === "ready" ? "" : (message || "");
+  post(Object.assign({ type: "status", stage, message: message || "" }, extra || {}));
+};
+
+window.kxSetActive = (on) => { active = !!on; };
+
+window.kxCapture = (id, quality, maxWidth) => {
+  try {
+    const vw = video.videoWidth, vh = video.videoHeight;
+    if (!vw || !vh) throw new Error("Camera not ready");
+    const scale = Math.min(1, (Number(maxWidth) || vw) / vw);
+    grab.width = Math.round(vw * scale);
+    grab.height = Math.round(vh * scale);
+    grab.getContext("2d").drawImage(video, 0, 0, grab.width, grab.height);
+    const url = grab.toDataURL("image/jpeg", Math.max(0.2, Math.min(0.95, Number(quality) || 0.6)));
+    post({ type: "capture", id, base64: url.split(",")[1] || "", w: grab.width, h: grab.height });
+  } catch (e) {
+    post({ type: "capture", id, error: String(e && e.message || e) });
+  }
+};
+
+const BONES = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28],[27,31],[28,32]];
+
+function draw(lm) {
+  if (!CFG.showSkeleton) return;
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (overlay.width !== vw || overlay.height !== vh) { overlay.width = vw; overlay.height = vh; }
+  ctx.clearRect(0, 0, vw, vh);
+  if (!lm || !lm.length) return;
+  ctx.lineWidth = Math.max(3, vw / 160);
+  ctx.strokeStyle = "rgba(0,255,159,0.9)";
+  ctx.fillStyle = "rgba(96,165,250,0.95)";
+  for (const [a, b] of BONES) {
+    const p = lm[a], q = lm[b];
+    if (!p || !q || p.visibility < 0.5 || q.visibility < 0.5) continue;
+    ctx.beginPath(); ctx.moveTo(p.x * vw, p.y * vh); ctx.lineTo(q.x * vw, q.y * vh); ctx.stroke();
+  }
+  for (let i = 11; i < 29; i++) {
+    const p = lm[i];
+    if (!p || p.visibility < 0.5) continue;
+    ctx.beginPath(); ctx.arc(p.x * vw, p.y * vh, Math.max(3, vw / 140), 0, Math.PI * 2); ctx.fill();
+  }
+}
+
+function loop() {
+  requestAnimationFrame(loop);
+  if (!landmarker || !active || video.readyState < 2) return;
+  const now = performance.now();
+  if (now - lastFrameAt < 1000 / CFG.fps) return;
+  if (video.currentTime === lastVideoTime) return;
+  lastFrameAt = now;
+  lastVideoTime = video.currentTime;
+  let res;
+  try { res = landmarker.detectForVideo(video, now); } catch (e) { return; }
+  const lm = res && res.landmarks && res.landmarks[0];
+  draw(lm);
+  if (lm && lm.length) {
+    const r = (n) => Math.round(n * 10000) / 10000;
+    post({ type: "pose", t: Date.now(), w: video.videoWidth, h: video.videoHeight,
+           lm: lm.map((p) => [r(p.x), r(p.y), r(p.z), r(p.visibility ?? 1)]) });
+  } else if (Date.now() - lastEmptyPostAt > 500) {
+    lastEmptyPostAt = Date.now();
+    post({ type: "pose", t: Date.now(), w: video.videoWidth, h: video.videoHeight, lm: [] });
+  }
+}
+
+async function start() {
+  try {
+    status("camera", "Starting camera…");
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: { ideal: CFG.facing }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
+    });
+    video.srcObject = stream;
+    await video.play().catch(() => {});
+    await new Promise((res) => { if (video.readyState >= 2) res(); else video.onloadeddata = () => res(); });
+    post({ type: "status", stage: "camera_ready", message: "", w: video.videoWidth, h: video.videoHeight });
+  } catch (e) {
+    status("error", "Camera unavailable: " + (e && e.message || e));
+    return;
+  }
+
+  try {
+    status("model", "Loading body tracking…");
+    const vision = await import(CFG.cdn + "/vision_bundle.mjs");
+    const fileset = await vision.FilesetResolver.forVisionTasks(CFG.cdn + "/wasm");
+    const make = (delegate) => vision.PoseLandmarker.createFromOptions(fileset, {
+      baseOptions: { modelAssetPath: CFG.modelUrl, delegate },
+      runningMode: "VIDEO",
+      numPoses: 1,
+      minPoseDetectionConfidence: 0.5,
+      minPosePresenceConfidence: 0.5,
+      minTrackingConfidence: 0.5,
+    });
+    let delegate = "GPU";
+    try { landmarker = await make("GPU"); } catch (e) { delegate = "CPU"; landmarker = await make("CPU"); }
+    status("ready", "", { delegate });
+  } catch (e) {
+    status("error", "Body tracking failed to load: " + (e && e.message || e));
+  }
+}
+
+requestAnimationFrame(loop);
+start();
+</script>
+</body>
+</html>`;
+}
+
+export default buildPoseCameraHtml;

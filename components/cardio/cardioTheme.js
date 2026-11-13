@@ -1,0 +1,12 @@
+export const BG = "#050B12";
+export const CARD = "#0C1724";
+export const CARD_2 = "#102031";
+export const STROKE = "#1A2E44";
+export const TEXT = "#EAF2FF";
+export const MUTED = "#7C93AD";
+export const ACCENT = "#60A5FA";
+export const GREEN = "#22C55E";
+export const AMBER = "#F59E0B";
+export const RED = "#EF4444";
+export const PURPLE = "#8B5CF6";
+export const CYAN = "#22D3EE";
