@@ -1730,14 +1730,33 @@ function NearbyTrailsCard({ styles }) {
         setStatus("error");
         return;
       }
-      const pos = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+      if (!(await Location.hasServicesEnabledAsync().catch(() => true))) {
+        setErrorMsg("Location is turned off on your phone. Turn it on, then try again.");
+        setStatus("error");
+        return;
+      }
+      // A recent fix is plenty to find trails, and avoids waiting on GPS
+      let pos = await Location.getLastKnownPositionAsync({ maxAge: 10 * 60 * 1000 }).catch(() => null);
+      if (!pos) {
+        pos = await Promise.race([
+          Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }),
+          new Promise((resolve) => setTimeout(() => resolve(null), 15000)),
+        ]).catch(() => null);
+      }
+      if (!pos?.coords) {
+        setErrorMsg("Couldn't get your location. Step outside or check location is on, then try again.");
+        setStatus("error");
+        return;
+      }
       const { latitude, longitude } = pos.coords;
       setUserCoord({ latitude, longitude });
       const results = await fetchNearbyTrails(latitude, longitude, forceRefresh);
       setTrails(results);
       setStatus("loaded");
     } catch (e) {
-      setErrorMsg("Could not load trails. Check your internet connection and try again.");
+      setErrorMsg(e?.message === "trail_service_unavailable"
+        ? "The trail map service is busy right now. Try again in a minute."
+        : "Could not load trails. Check your internet connection and try again.");
       setStatus("error");
     }
   };
