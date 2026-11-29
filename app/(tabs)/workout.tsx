@@ -7,6 +7,7 @@ import CardioTrackingScreen from '../../components/CardioTrackingScreen';
 import WorkoutDashboard from '../../components/WorkoutDashboard';
 import {
   loadActiveWorkout,
+  loadWorkoutPlan,
   stagePlannedSessionForDate,
   stageSessionForActive,
 } from '../../components/workoutStore';
@@ -20,6 +21,8 @@ export default function Workout() {
     dateKey?: string;
     t?: string;
     openLiveCoach?: string;
+    openCardio?: string;
+    sessionId?: string;
   }>();
   const [showCardio, setShowCardio] = useState(false);
   const [showActive, setShowActive] = useState(false);
@@ -59,6 +62,13 @@ export default function Workout() {
     if (!isTabFocused || showActive || showCardio || openingFromPlanner) return;
     refreshResumeMeta();
   }, [isTabFocused, showActive, showCardio, openingFromPlanner, refreshResumeMeta]);
+
+  // Home → "Start run": open the cardio screen
+  useEffect(() => {
+    if (!isTabFocused || params.openCardio !== '1') return;
+    setShowCardio(true);
+    try { router.replace('/(tabs)/workout'); } catch {}
+  }, [isTabFocused, params.openCardio, params.t, router]);
 
   // Reset handler when deep-link params are cleared
   useEffect(() => {
@@ -112,7 +122,11 @@ export default function Workout() {
               return;
             }
           }
-          await stagePlannedSessionForDate(params.dateKey || null);
+          // A specific session (e.g. catching up a missed one), else the one planned for the day
+          const plan = params.sessionId ? await loadWorkoutPlan().catch(() => null) : null;
+          const wanted = plan?.sessions?.find((s: any) => String(s?.id) === String(params.sessionId));
+          if (wanted) await stageSessionForActive(wanted);
+          else await stagePlannedSessionForDate(params.dateKey || null);
         } else if (!hasActive) {
           await stagePlannedSessionForDate(params.dateKey || null);
         }

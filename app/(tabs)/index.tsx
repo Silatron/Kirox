@@ -40,6 +40,8 @@ import { loadSleepLog } from "../../lib/sleepStore";
 import { pickTodayAction } from "../../lib/todayActionEngine";
 import { getTodayActionStatus } from "../../lib/todayActionStore";
 import { runWeeklyAutoCoach } from "../../lib/autoCoachPlan";
+import TodayCoachCard from "../../components/dashboard/TodayCoachCard";
+import WeeklyCheckInCard from "../../components/dashboard/WeeklyCheckInCard";
 import { runWeeklyCalorieCoach } from "../../lib/autoCalorieCoach";
 import GoalsCard from "../../components/home/GoalsCard";
 import KIcon from "../../components/ui/KIcon";
@@ -1105,77 +1107,27 @@ export default function DashboardScreen() {
               ].filter(Boolean) as React.ReactElement[];
               const tileRows: React.ReactElement[][] = [];
               for (let i = 0; i < todayTiles.length; i += 2) tileRows.push(todayTiles.slice(i, i + 2));
-              if (todayTiles.length === 0 && !snap.todaySession) return null;
-              const trainedToday = snap.lastWorkoutDays === 0;
-              const session = snap.todaySession;
+              if (todayTiles.length === 0 && !sectionPrefs.showWorkout) return null;
               return (
                 <View key="today">
                   <View style={s.sectionTitleRow}>
                     <Text style={[s.sectionTitle, { color: theme.text }]}>Today</Text>
                   </View>
-                  {sectionPrefs.showWorkout && session && (
-                    <View style={[s.card, { borderColor: theme.green + "44", backgroundColor: theme.green + "10", marginBottom: 12 }]}>
-                      <Text style={{ color: theme.green, fontSize: 10, fontWeight: "900", letterSpacing: 1, marginBottom: 4 }}>
-                        {trainedToday ? "TRAINED TODAY · PLANNED" : "TODAY'S SESSION"}
-                      </Text>
-                      <Text style={{ color: theme.text, fontSize: 18, fontWeight: "900", marginBottom: 4 }}>
-                        {String(session.label || "Workout")}
-                      </Text>
-                      <Text style={{ color: theme.muted, fontSize: 13, fontWeight: "600", marginBottom: 12 }}>
-                        {[
-                          session.exercises?.length ? `${session.exercises.length} exercises` : null,
-                          session.focus || null,
-                          trainedToday ? "Already logged — you can still re-run or open Live Coach" : "Not logged yet",
-                        ].filter(Boolean).join(" · ")}
-                      </Text>
-                      <View style={{ flexDirection: "row", gap: 8 }}>
-                        <TouchableOpacity
-                          style={{ flex: 1, backgroundColor: theme.green, borderRadius: 12, paddingVertical: 12, alignItems: "center" }}
-                          activeOpacity={0.85}
-                          onPress={() =>
-                            router.push({
-                              pathname: "/(tabs)/workout",
-                              params: {
-                                stagePlan: "1",
-                                openActive: "1",
-                                t: String(Date.now()),
-                              },
-                            })
-                          }
-                        >
-                          <Text style={{ color: "#000", fontWeight: "900", fontSize: 13 }}>
-                            {trainedToday ? "▶ Train again" : "▶ Start workout"}
-                          </Text>
-                        </TouchableOpacity>
-                        <TouchableOpacity
-                          style={{
-                            flex: 1,
-                            backgroundColor: theme.cardInner,
-                            borderRadius: 12,
-                            borderWidth: 1,
-                            borderColor: theme.accent + "66",
-                            paddingVertical: 12,
-                            alignItems: "center",
-                          }}
-                          activeOpacity={0.85}
-                          onPress={() =>
-                            router.push({
-                              pathname: "/(tabs)/workout",
-                              params: {
-                                stagePlan: "1",
-                                openLiveCoach: "1",
-                                t: String(Date.now()),
-                              },
-                            })
-                          }
-                        >
-                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                            <KIcon name="mic-outline" size={15} color={theme.accent} />
-                            <Text style={{ color: theme.accent, fontWeight: "900", fontSize: 13 }}>Live Coach</Text>
-                          </View>
-                        </TouchableOpacity>
-                      </View>
-                    </View>
+                  <WeeklyCheckInCard />
+                  {sectionPrefs.showWorkout && (
+                    <TodayCoachCard
+                      onStartWorkout={(sessionId: string | null) =>
+                        router.push({
+                          pathname: "/(tabs)/workout",
+                          params: { stagePlan: "1", openActive: "1", ...(sessionId ? { sessionId: String(sessionId) } : {}), t: String(Date.now()) },
+                        })
+                      }
+                      onLiveCoach={() =>
+                        router.push({ pathname: "/(tabs)/workout", params: { stagePlan: "1", openLiveCoach: "1", t: String(Date.now()) } })
+                      }
+                      onStartRun={() => router.push({ pathname: "/(tabs)/workout", params: { openCardio: "1", t: String(Date.now()) } })}
+                      onOpenWorkout={() => router.push("/(tabs)/workout")}
+                    />
                   )}
                   {tileRows.map((row, i) => (
                     <View key={i} style={s.tileRow}>{row}</View>
