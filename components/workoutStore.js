@@ -1320,6 +1320,23 @@ async function applyReadinessToSession(session) {
   }
 }
 
+/** Logged injuries → swap exercises that load the sore area. Returns { session, changes, message }. */
+async function applyInjuriesToActiveSession(session) {
+  try {
+    const [{ applyInjuriesToSession, describeInjuryChanges }, { getInjuries }] = await Promise.all([
+      import("../lib/injuryAdjust"),
+      import("../lib/injuryStore"),
+    ]);
+    const injuries = await getInjuries().catch(() => []);
+    if (!injuries.length) return { session, changes: [], message: "" };
+    const { session: safer, changes } = applyInjuriesToSession(session, injuries);
+    return { session: safer, changes, message: describeInjuryChanges(changes, injuries) };
+  } catch (e) {
+    console.log("applyInjuriesToActiveSession failed", e?.message || e);
+    return { session, changes: [], message: "" };
+  }
+}
+
 /** Switch a lightened active workout back to the full plan (only before any set is ticked). */
 export async function restoreFullSessionForActive() {
   const active = await loadActiveWorkout();
@@ -1343,9 +1360,21 @@ async function buildActiveWorkoutFromSession(session, meta = {}) {
   cleanSession = await seedSessionFromHistory(cleanSession);
   let readinessAdjust = null;
   if (meta.source !== "history") {
+    const asPlanned = deepClone(cleanSession);
     const adjusted = await applyReadinessToSession(cleanSession);
     cleanSession = adjusted.session;
     readinessAdjust = adjusted.readinessAdjust;
+    const injured = await applyInjuriesToActiveSession(cleanSession);
+    if (injured.message) {
+      cleanSession = injured.session;
+      readinessAdjust = {
+        ...(readinessAdjust || { level: "injury", reasons: [], changes: [], appliedAt: new Date().toISOString() }),
+        message: [readinessAdjust?.message, injured.message].filter(Boolean).join("\n\n"),
+        injurySwaps: injured.changes,
+        // "Train as planned" goes back to the session before any coach changes
+        original: asPlanned,
+      };
+    }
   }
 
   const active = {

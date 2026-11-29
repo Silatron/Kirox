@@ -4555,6 +4555,9 @@ export default function ActiveWorkoutScreen({ onExit }) {
                   {currentExercise ? `Exercise ${currentExerciseIndex + 1} of ${exercises.length}` : `${exercises.length} exercises`}
                   {nextExercise ? `  ·  Next: ${nextExercise.name}` : "  ·  Finish strong"}
                 </Text>
+                {currentExercise?.coachNote ? (
+                  <Text style={[styles.focusMeta, { color: theme.orange, marginTop: 4 }]}>{currentExercise.coachNote}</Text>
+                ) : null}
               </View>
               <View style={styles.focusPercentPill}>
                 <Text style={styles.focusPercentText}>{Math.round(completionRatio * 100)}%</Text>
@@ -4742,6 +4745,11 @@ export default function ActiveWorkoutScreen({ onExit }) {
                       return w ? `  ·  ${w}kg` : "";
                     })()}
                   </Text>
+                  {!!exercise.coachNote && (
+                    <Text style={{ color: theme.orange, fontSize: 11, fontWeight: "700", marginTop: 3 }}>
+                      {exercise.coachNote}
+                    </Text>
+                  )}
                   {!!exercise.progressionNote && (
                     <Text style={{ color: GREEN, fontSize: 11, fontWeight: "700", marginTop: 3 }}>
                       {exercise.progressionNote}

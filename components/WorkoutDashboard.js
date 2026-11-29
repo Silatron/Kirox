@@ -25,6 +25,7 @@ import MuscleMapSvg from "./MuscleMapSvg";
 import MuscleVolumeCard from "./MuscleVolumeCard";
 import { buildMuscleVolumeReport } from "../lib/muscleVolume";
 import { currentAutoCoachNote, markAutoCoachSeen, runWeeklyAutoCoach, undoWeeklyAutoCoach } from "../lib/autoCoachPlan";
+import { planCatchUp } from "../lib/missedSessions";
 import { cancelReminder, requestNotificationPermissions, scheduleWeekly } from "../lib/notificationService";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
@@ -1237,6 +1238,18 @@ container: { flex: 1, backgroundColor: BG },
 
   // This week's automatic plan change (shown until seen or undone)
   const autoCoachNote = useMemo(() => currentAutoCoachNote(plan), [plan]);
+  const [catchUpDismissed, setCatchUpDismissed] = useState(null);
+  useEffect(() => {
+    AsyncStorage.getItem("kirox_catchup_dismissed_v1").then(setCatchUpDismissed).catch(() => {});
+  }, []);
+  const catchUp = useMemo(() => {
+    try { return planCatchUp(plan, log); } catch { return null; }
+  }, [plan, log]);
+  const dismissCatchUp = () => {
+    if (!catchUp) return;
+    setCatchUpDismissed(catchUp.key);
+    AsyncStorage.setItem("kirox_catchup_dismissed_v1", catchUp.key).catch(() => {});
+  };
 
   // Weekly hard sets per muscle vs growth landmarks
   const muscleVolumeReport = useMemo(() => buildMuscleVolumeReport(log, { plan }), [log, plan]);
@@ -1575,6 +1588,39 @@ container: { flex: 1, backgroundColor: BG },
                   </TouchableOpacity>
                 </View>
               </TouchableOpacity>
+            )}
+
+            {!!catchUp && catchUpDismissed !== catchUp.key && (
+              <View style={{ backgroundColor: AMBER + "14", borderWidth: 1, borderColor: AMBER + "55", borderRadius: 14, padding: 14, marginBottom: 14, gap: 8 }}>
+                <Text style={{ color: AMBER, fontSize: 11, fontWeight: "900", textTransform: "uppercase", letterSpacing: 0.6 }}>
+                  {catchUp.kind === "let_go" ? "Coach: reset the week" : "Coach: catch-up"}
+                </Text>
+                <Text style={{ color: TEXT, fontSize: 13, fontWeight: "700", lineHeight: 19 }}>{catchUp.message}</Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10, marginTop: 2 }}>
+                  {catchUp.primary && typeof onStartWorkout === "function" ? (
+                    <TouchableOpacity
+                      onPress={() => { dismissCatchUp(); onStartWorkout(catchUp.primary.session); }}
+                      style={{ backgroundColor: AMBER, borderRadius: 10, paddingVertical: 9, paddingHorizontal: 16 }}
+                    >
+                      <Text style={{ color: "#fff", fontSize: 13, fontWeight: "900" }}>{catchUp.primary.label}</Text>
+                    </TouchableOpacity>
+                  ) : null}
+                  {catchUp.secondary && typeof onStartWorkout === "function" ? (
+                    <TouchableOpacity
+                      onPress={() => { dismissCatchUp(); onStartWorkout(catchUp.secondary.session); }}
+                      style={{ borderWidth: 1, borderColor: AMBER + "66", borderRadius: 10, paddingVertical: 9, paddingHorizontal: 16 }}
+                    >
+                      <Text style={{ color: AMBER, fontSize: 13, fontWeight: "800" }}>{catchUp.secondary.label}</Text>
+                    </TouchableOpacity>
+                  ) : null}
+                  <TouchableOpacity
+                    onPress={dismissCatchUp}
+                    style={{ borderWidth: 1, borderColor: BORDER, borderRadius: 10, paddingVertical: 9, paddingHorizontal: 16 }}
+                  >
+                    <Text style={{ color: MUTED, fontSize: 13, fontWeight: "800" }}>{catchUp.primary ? "Not today" : "Got it"}</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
             )}
 
             {!!autoCoachNote && (
