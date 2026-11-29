@@ -220,6 +220,9 @@ export default function AskKirox({
       case 'add_todo':            return `Add task: "${action.title || 'Task'}"`;
       case 'log_water':           return `Log ${action.ml || 250}ml water`;
       case 'substitute_exercise': return `Swap ${action.exerciseName || 'exercise'}`;
+      case 'set_run_goal':        return `Set run goal: ${action.race || 'run'}${action.raceDate ? ` on ${action.raceDate}` : ''}`;
+      case 'add_injury':          return `Note injury: ${action.label || ''}`;
+      case 'remove_injury':       return `Clear injury: ${action.label || ''}`;
       default:                    return `Apply: ${action.type}`;
     }
   }

@@ -43,6 +43,8 @@ import { useTheme } from "../contexts/ThemeContext";
 import { getCardioLevel, getLevelColor, getLevelEmoji } from "../lib/strengthStandards";
 import { loadPlanSetup } from "./workoutStore";
 import { distanceToTrailKm, fetchNearbyTrails } from "../lib/trailsStore";
+import RunCoachCard from "./cardio/RunCoachCard";
+import { feedbackForLatestRun, loadRunCoach, normaliseRuns } from "../lib/runCoach";
 import {
     ACTIVITY_TYPES,
     DEFAULT_DASHBOARD_GOALS,
@@ -1648,6 +1650,20 @@ function SessionSummary({ session, history, onDone, styles }) {
   const paceZone = activity.display === "pace" ? getPaceZone(session.avgSpeedMps) : null;
   const cuePrefs = normalisePrefs(session.cuePrefs);
   const intervals = normaliseIntervals(session.intervals);
+  const [coachLine, setCoachLine] = useState("");
+
+  // Run coach: how this run went against what was planned for it
+  useEffect(() => {
+    let alive = true;
+    loadRunCoach()
+      .then((state) => {
+        if (!alive || !state?.current) return;
+        const line = feedbackForLatestRun(state.current, normaliseRuns([session, ...(history || [])]));
+        if (line) setCoachLine(line);
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [session, history]);
 
   return (
     <SafeAreaView style={styles.root}>
@@ -1673,6 +1689,13 @@ function SessionSummary({ session, history, onDone, styles }) {
             </View>
           ))}
         </View>
+
+        {coachLine ? (
+          <View style={styles.settingsMiniCardInline}>
+            <Text style={styles.settingsMiniTitle}>Run coach</Text>
+            <Text style={styles.settingsMiniBody}>{coachLine}</Text>
+          </View>
+        ) : null}
 
         {compare ? (
           <View style={styles.compareCard}>
@@ -1969,14 +1992,14 @@ export default function CardioTrackingScreen({ onExit }) {
     setShowResumePrompt(false);
   }, []);
 
-  const startSession = async (mode) => {
+  const startSession = async (mode, activityId = null) => {
     if (resumeData) {
       Alert.alert("Active session detected", "Resume the current session or discard it before starting a new one.");
       setShowResumePrompt(true);
       return;
     }
 
-    const selected = mode === "gps" ? selectedOutdoor : selectedIndoor;
+    const selected = activityId ? resolveActivity(activityId) : mode === "gps" ? selectedOutdoor : selectedIndoor;
     try {
       let backgroundTracking = false;
       if (selected.mode === "gps") {
@@ -2149,6 +2172,8 @@ export default function CardioTrackingScreen({ onExit }) {
         <ProgressChart series={trend} mode={chartMode} onChangeMode={setChartMode} styles={styles} />
         <LastSessionSpotlight session={lastSession} history={history.slice(1)} onOpen={() => { if (lastSession) { setDetailSession(lastSession); setScreen("details"); } }} styles={styles} />
         <BestEffortsRow efforts={efforts} styles={styles} />
+        <RunCoachCard styles={styles} history={history} onStartRun={() => startSession("gps", "run")} />
+
         <NearbyTrailsCard styles={styles} />
 
         {(() => {
