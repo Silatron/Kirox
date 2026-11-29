@@ -39,9 +39,10 @@ import { DEFAULT_SECTION_PREFS, loadSectionPrefs, saveSectionPrefs } from "../..
 import { loadSleepLog } from "../../lib/sleepStore";
 import { pickTodayAction } from "../../lib/todayActionEngine";
 import { getTodayActionStatus } from "../../lib/todayActionStore";
-import { runWeeklyAutoCoach } from "../../lib/autoCoachPlan";
+import { runWeeklyCoach } from "../../lib/weeklyCoach";
 import TodayCoachCard from "../../components/dashboard/TodayCoachCard";
 import WeeklyCheckInCard from "../../components/dashboard/WeeklyCheckInCard";
+import WeeklyCoachCard from "../../components/dashboard/WeeklyCoachCard";
 import { runWeeklyCalorieCoach } from "../../lib/autoCalorieCoach";
 import GoalsCard from "../../components/home/GoalsCard";
 import KIcon from "../../components/ui/KIcon";
@@ -526,8 +527,8 @@ export default function DashboardScreen() {
   }, []);
 
   useEffect(() => {
-    // Weekly automatic plan coaching (deloads, set changes) — once a week, silent here
-    runWeeklyAutoCoach().catch(() => {});
+    // One weekly coaching run: running, then lifting, then calories, then the report
+    runWeeklyCoach().catch(() => {});
     runWeeklyCalorieCoach().catch(() => {});
     loadProfile().then(p => setProfile(p)).catch(() => {});
     AsyncStorage.getItem(ORDER_KEY).then(v => {
@@ -1113,6 +1114,7 @@ export default function DashboardScreen() {
                   <View style={s.sectionTitleRow}>
                     <Text style={[s.sectionTitle, { color: theme.text }]}>Today</Text>
                   </View>
+                  <WeeklyCoachCard />
                   <WeeklyCheckInCard />
                   {sectionPrefs.showWorkout && (
                     <TodayCoachCard

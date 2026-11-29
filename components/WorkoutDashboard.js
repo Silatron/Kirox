@@ -24,7 +24,7 @@ import { loadTemplates, saveTemplate, deleteTemplate } from "../lib/templateStor
 import MuscleMapSvg from "./MuscleMapSvg";
 import MuscleVolumeCard from "./MuscleVolumeCard";
 import { buildMuscleVolumeReport } from "../lib/muscleVolume";
-import { currentAutoCoachNote, markAutoCoachSeen, runWeeklyAutoCoach, undoWeeklyAutoCoach } from "../lib/autoCoachPlan";
+import { blockWeek, currentAutoCoachNote, markAutoCoachSeen, runWeeklyAutoCoach, undoWeeklyAutoCoach } from "../lib/autoCoachPlan";
 import { planCatchUp } from "../lib/missedSessions";
 import { cancelReminder, requestNotificationPermissions, scheduleWeekly } from "../lib/notificationService";
 import AsyncStorage from "@react-native-async-storage/async-storage";
@@ -1210,11 +1210,13 @@ container: { flex: 1, backgroundColor: BG },
   const trainingStreak = useMemo(() => computeTrainingStreak(log), [log]);
 
   const deloadRecommended = useMemo(() => {
+    // The weekly coach schedules deloads itself; this older rule only applies when it's switched off
+    if (plan?.autoCoach?.enabled !== false) return false;
     const completed = weeklyVolume.filter((w) => !w.isCurrentWeek);
     if (completed.length < 3) return false;
     const last3 = completed.slice(-3);
     return last3.every((w) => w.sessions >= 3);
-  }, [weeklyVolume]);
+  }, [weeklyVolume, plan]);
 
   const coachBrief = useMemo(
     () =>
@@ -1231,10 +1233,10 @@ container: { flex: 1, backgroundColor: BG },
 
   const periodizationPhase = useMemo(() => {
     if (log.length < 3) return null;
-    // Count real training weeks (dates), not sessions ÷ 3
-    const week = getCurrentMesocycleWeek(log);
+    // Same block week the weekly coach uses, so the two never disagree about deloads
+    const week = plan?.sessions?.length && plan?.autoCoach?.enabled !== false ? blockWeek(plan, log) : getCurrentMesocycleWeek(log);
     return getPeriodizationGuidance(week);
-  }, [log]);
+  }, [log, plan]);
 
   // This week's automatic plan change (shown until seen or undone)
   const autoCoachNote = useMemo(() => currentAutoCoachNote(plan), [plan]);

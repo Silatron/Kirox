@@ -42,6 +42,8 @@ export default function WeeklyCheckInCard() {
     setSaving(true);
     try {
       const r = await applyCheckIn(answers);
+      // A Monday check-in changes this week: rebuild the coach's report
+      import("../../lib/weeklyCoach").then((m) => m.refreshWeeklyReport()).catch(() => {});
       setResult(r);
       setOpen(false);
       setDue(false);

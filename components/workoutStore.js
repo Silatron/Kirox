@@ -1300,7 +1300,9 @@ async function applyReadinessToSession(session) {
       loadSleepLog().catch(() => []),
     ]);
     if (plan?.autoCoach?.readiness === false) return { session, readinessAdjust: null };
-    const decision = decideSessionAdjustment({ sleepLog, workoutLog: log, deloadActive: !!plan?.autoCoach?.deload });
+    const { weekStartKey } = await import("../lib/autoCoachPlan");
+    const weekLighter = !!plan?.autoCoach?.checkInHold && plan.autoCoach.checkInHold === weekStartKey(new Date());
+    const decision = decideSessionAdjustment({ sleepLog, workoutLog: log, deloadActive: !!plan?.autoCoach?.deload, weekLighter });
     if (decision.level === "none") return { session, readinessAdjust: null };
     const { session: lighter, changes } = applySessionAdjustment(session, decision);
     return {
