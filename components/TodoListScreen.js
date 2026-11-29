@@ -41,6 +41,7 @@ import {
   toggleTodoDone,
   updateTodo,
 } from "./todoStore";
+import BackButton from "./BackButton";
 
 const BG = "#070C12";
 const CARD = "#0f1623";
@@ -452,6 +453,7 @@ export default function TodoListScreen({ isFocused = true, focusDateKey = "" }) 
     <View style={styles.screen}>
       <View style={styles.header}>
         <View>
+          <BackButton />
           <Text style={styles.title}>To Do</Text>
           <Text style={styles.subtitle}>
             {loading ? "Loading tasks..." : `${countOpenTodoSeries(todos)} open · recurring supported`}

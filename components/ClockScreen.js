@@ -16,6 +16,7 @@ import {
   View,
 } from "react-native";
 import { requestPermissions, scheduleImmediate } from "../lib/notificationService";
+import BackButton from "./BackButton";
 
 const BG = "#070C12";
 const PANEL = "#0B1622";
@@ -974,6 +975,7 @@ export default function ClockScreen() {
   return (
     <View style={styles.screen}>
       <View style={{ flex: 1, padding: 16, paddingTop: (Platform.OS === "android" ? (StatusBar.currentHeight || 0) : 44) + 8 }}>
+        <BackButton />
         {tab === "ALARM" ? (
           <AlarmSection alarms={alarms} onSaveAlarms={handleSaveAlarms} />
         ) : null}

@@ -25,6 +25,7 @@ import { buildWeeklyReview } from "../lib/weeklyReviewEngine";
 import { loadWeightLog } from "../lib/weightStore";
 import AskKirox from "./AskKirox";
 import { todayKey } from "./nutritionStore";
+import BackButton from "./BackButton";
 
 function cleanText(value, fallback = "") {
   const text = String(value ?? "").trim();
@@ -644,6 +645,7 @@ export default function MorningBriefing({
     >
       <View style={styles.headerRow}>
         <View>
+          <BackButton />
           <Text style={styles.title}>Morning Briefing</Text>
           <Text style={styles.dateText}>{dateLabel}</Text>
         </View>

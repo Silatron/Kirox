@@ -65,6 +65,7 @@ export default function TabLayout() {
 
   return (
     <Tabs
+      backBehavior="history"
       screenOptions={{
         tabBarActiveTintColor: theme.tabActive,
         tabBarInactiveTintColor: theme.subtle,

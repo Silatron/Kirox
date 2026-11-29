@@ -396,8 +396,8 @@ export default function NutritionLog({ onAdd, isFocused }) {
     scanHeroBtnTxt: { fontSize: 20 },
     scanHeroBtnLabel: { color: MUTED, fontSize: 10, fontWeight: "800", marginTop: 2 },
     scanHeroIcon: { width: 60, alignItems: "center", justifyContent: "center" },
-    tabRow: { paddingHorizontal: 16, paddingBottom: 8, gap: 8 },
-    tabBtn: { backgroundColor: HEADER, borderWidth: 1, borderColor: STROKE, borderRadius: 999, paddingHorizontal: 14, paddingVertical: 10 },
+    tabRow: { flexDirection: "row", flexWrap: "wrap", paddingHorizontal: 16, paddingBottom: 8, gap: 8 },
+    tabBtn: { flexGrow: 1, flexBasis: "30%", alignItems: "center", backgroundColor: HEADER, borderWidth: 1, borderColor: STROKE, borderRadius: 999, paddingHorizontal: 10, paddingVertical: 10 },
     tabBtnOn: { backgroundColor: "rgba(59,130,246,0.15)", borderColor: ACCENT },
     tabBtnText: { color: MUTED, fontSize: 12, fontWeight: "800" },
     tabBtnTextOn: { color: TEXT },
@@ -1118,13 +1118,13 @@ const [selections, setSelections] = useState({});
           </View>
         )}
 
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.tabRow}>
+        <View style={styles.tabRow}>
           {TABS.map((tab) => (
             <TouchableOpacity key={tab} style={[styles.tabBtn, activeTab === tab && styles.tabBtnOn]} onPress={() => setActiveTab(tab)}>
-              <Text style={[styles.tabBtnText, activeTab === tab && styles.tabBtnTextOn]}>{tab}</Text>
+              <Text style={[styles.tabBtnText, activeTab === tab && styles.tabBtnTextOn]} numberOfLines={1}>{tab}</Text>
             </TouchableOpacity>
           ))}
-        </ScrollView>
+        </View>
 
         {activeTab === "Dashboard" && (
           <>
@@ -1926,4 +1926,4 @@ const [selections, setSelections] = useState({});
     </View>
   );
 }
-
+

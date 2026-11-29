@@ -30,6 +30,7 @@ import {
     saveShoppingFrequency,
     saveShoppingItems,
 } from "./shoppingStore";
+import BackButton from "./BackButton";
 
 const BG = "#050509";
 const CARD = "#091427";
@@ -591,6 +592,7 @@ export default function ShoppingListScreen({ isFocused }) {
     <View>
       <View style={[s.header, { paddingTop: insets.top + 8 }]}>
         <View style={{ flex: 1 }}>
+          <BackButton />
           <Text style={s.title}>Shopping List</Text>
           <Text style={s.subtitle}>{openCount} left • {doneCount} purchased</Text>
         </View>
@@ -650,7 +652,7 @@ export default function ShoppingListScreen({ isFocused }) {
         </View>
       )}
 
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.controlsBar}>
+      <View style={s.controlsBar}>
         <TouchableOpacity style={s.dropdownBtn} onPress={() => setCategoryPickerOpen(true)}>
           <Text style={s.dropdownBtnTxt} numberOfLines={1}>{activeCategory.emoji} {activeCategory.label}</Text>
         </TouchableOpacity>
@@ -669,7 +671,7 @@ export default function ShoppingListScreen({ isFocused }) {
         <TouchableOpacity style={s.miniBtn} onPress={() => setSuggestOpen(true)}>
           <Text style={s.miniBtnTxt} numberOfLines={1}>AI Shopper</Text>
         </TouchableOpacity>
-      </ScrollView>
+      </View>
 
       {selectionMode && selectedCount > 0 && (
         <View style={s.selectionStrip}>
@@ -1273,6 +1275,7 @@ const s = StyleSheet.create({
   routeChipTxt: { color: TEXT, fontSize: 12, fontWeight: "800" },
   controlsBar: {
     flexDirection: "row",
+    flexWrap: "wrap",
     paddingHorizontal: 10,
     paddingBottom: 6,
     paddingTop: 4,
@@ -1280,7 +1283,9 @@ const s = StyleSheet.create({
     alignItems: "center",
   },
   dropdownBtn: {
-    minWidth: 120,
+    flexGrow: 1,
+    flexBasis: "45%",
+    alignItems: "center",
     backgroundColor: CARD_2,
     borderRadius: 12,
     borderWidth: 1,
@@ -1290,7 +1295,8 @@ const s = StyleSheet.create({
   },
   dropdownBtnTxt: { color: TEXT, fontWeight: "800", fontSize: 13 },
   miniBtn: {
-    minWidth: 84,
+    flexGrow: 1,
+    flexBasis: "45%",
     backgroundColor: CARD_2,
     borderRadius: 12,
     borderWidth: 1,

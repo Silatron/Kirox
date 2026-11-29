@@ -41,6 +41,7 @@ import {
 } from '../../lib/supplementStore';
 import { convertHeight, convertWeight, formatHeight, formatWeight, getUnits } from '../../lib/unitsStore';
 import { loadWeightLog, logWeight } from '../../lib/weightStore';
+import BackButton from '../../components/BackButton';
 
 const AMBER = '#f59e0b';
 const RED = '#ef4444';
@@ -725,6 +726,7 @@ export default function HealthTab() {
   return (
     <SafeAreaView style={[s.screen, { backgroundColor: BG }]} edges={['top']}>
       <ScrollView contentContainerStyle={s.content}>
+        <BackButton />
         <Text style={[s.title, { color: TEXT }]}>Health</Text>
         <Text style={[s.subtitle, { color: MUTED }]}>Your stats and progress at a glance</Text>
 

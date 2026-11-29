@@ -2197,10 +2197,10 @@ export default {
 export async function convertTextToKiroxActions(text = "") {
   const body = String(text || "").trim();
   if (!body) return [];
-  const { IMPORT_FORMAT_GUIDE, extractActions } = await import("../lib/aiImport");
+  const { IMPORT_ACTION_SCHEMA, extractActions } = await import("../lib/aiImport");
   const today = new Date();
   const todayKeyLocal = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
-  const system = `You convert a conversation the user had with another AI coach into actions for the Kirox app. Today is ${todayKeyLocal}. Only include things the conversation actually settled on (a plan, targets, goals, tasks). Never invent numbers. Reply with ONLY a JSON array of actions, no prose.\n\n${IMPORT_FORMAT_GUIDE}`;
+  const system = `You convert a conversation the user had with another AI coach into actions for the Kirox app. Today is ${todayKeyLocal}. Only include things the conversation actually settled on (a plan, targets, goals, tasks). Never invent numbers. Reply with ONLY a JSON array of actions, no prose.\n\n${IMPORT_ACTION_SCHEMA}`;
   const reply = await callGemini(`Conversation to convert:\n\n${body.slice(0, 24000)}`, system, { timeoutMs: 60000 });
   const parsed = extractJson(reply);
   return extractActions(Array.isArray(parsed) ? JSON.stringify(parsed) : JSON.stringify(parsed?.actions || []));

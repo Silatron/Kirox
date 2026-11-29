@@ -48,6 +48,7 @@ import {
 } from '../../lib/lifestyleTodoStore';
 import { loadNotes, saveNotes } from '../../lib/notesStore';
 import { loadProfile } from '../../lib/profileStore';
+import BackButton from '../../components/BackButton';
 
 const W = Dimensions.get('window').width;
 
@@ -371,6 +372,7 @@ export default function LifestyleTab() {
 
         {/* ── Header ── */}
         <View style={s.header}>
+          <BackButton />
           <Text style={s.title}>Lifestyle</Text>
           <Text style={s.subtitle}>
             {isLoading ? 'Loading…' : [
