@@ -1556,7 +1556,8 @@ async function applyDoubleProgressionFromActive(active) {
     // Deload week or a readiness-lightened day: lighter on purpose — don't treat
     // easy reps (or the lower loads) as a reason to change next session's weight
     if (plan?.autoCoach?.deload) return null;
-    if (active?.readinessAdjust?.level && !active.readinessAdjust.restored) return null;
+    // (Injury swaps alone don't count: the other lifts were trained as normal)
+    if (active?.readinessAdjust?.level && active.readinessAdjust.level !== "injury" && !active.readinessAdjust.restored) return null;
 
     const sessionId = cleanText(active.sessionId || active.session?.id);
     const sessionIdx = plan.sessions.findIndex(
@@ -1571,6 +1572,8 @@ async function applyDoubleProgressionFromActive(active) {
         (e) => cleanText(e?.id) === cleanText(planEx?.id) || normalizeName(e?.name) === normalizeName(planEx?.name)
       );
       if (!activeEx) return planEx;
+      // Swapped for an injury today: a different lift, so its numbers say nothing about this one
+      if (activeEx.swappedFrom) return planEx;
 
       const doneMap = active.done?.[activeEx.id] || active.done?.[planEx.id] || {};
       const edited = active.sessionEdits?.[activeEx.id]?.sets || active.sessionEdits?.[planEx.id]?.sets;
