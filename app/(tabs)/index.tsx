@@ -43,6 +43,7 @@ import { runWeeklyCoach } from "../../lib/weeklyCoach";
 import TodayCoachCard from "../../components/dashboard/TodayCoachCard";
 import WeeklyCheckInCard from "../../components/dashboard/WeeklyCheckInCard";
 import WeeklyCoachCard from "../../components/dashboard/WeeklyCoachCard";
+import ProgressReportCard from "../../components/dashboard/ProgressReportCard";
 import { runWeeklyCalorieCoach } from "../../lib/autoCalorieCoach";
 import GoalsCard from "../../components/home/GoalsCard";
 import KIcon from "../../components/ui/KIcon";
@@ -1114,6 +1115,7 @@ export default function DashboardScreen() {
                   <View style={s.sectionTitleRow}>
                     <Text style={[s.sectionTitle, { color: theme.text }]}>Today</Text>
                   </View>
+                  <ProgressReportCard />
                   <WeeklyCoachCard />
                   <WeeklyCheckInCard />
                   {sectionPrefs.showWorkout && (

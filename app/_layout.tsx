@@ -63,6 +63,7 @@ export default function RootLayout() {
         <Stack.Screen name="livecoach" />
         <Stack.Screen name="kiosk" />
         <Stack.Screen name="morning" />
+        <Stack.Screen name="progress" />
       </Stack>
     </SafeAreaProvider>
     </ThemeProvider>

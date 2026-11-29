@@ -1,6 +1,6 @@
 // Home → "Your coach this week": the one place the coach explains the week.
 // Full report until you've read it, then a one-line summary you can tap to reopen.
-import { useFocusEffect } from "expo-router";
+import { useFocusEffect, useRouter } from "expo-router";
 import { useCallback, useEffect, useState } from "react";
 import { ActivityIndicator, Text, TouchableOpacity, View } from "react-native";
 import { useTheme } from "../../contexts/ThemeContext";
@@ -18,6 +18,7 @@ const MODE_LABEL = {
 
 export default function WeeklyCoachCard() {
   const { theme } = useTheme();
+  const router = useRouter();
   const [state, setState] = useState(null);
   const [expanded, setExpanded] = useState(false);
   const [undoing, setUndoing] = useState("");
@@ -76,6 +77,11 @@ export default function WeeklyCoachCard() {
         <View key={sec.key} style={{ gap: 4 }}>
           <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
             <Text style={{ color: theme.text, fontSize: 13, fontWeight: "900" }}>{sec.title}</Text>
+            {sec.key === "goal" ? (
+              <TouchableOpacity onPress={() => router.push("/progress")} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+                <Text style={{ color: theme.accent, fontSize: 12, fontWeight: "800" }}>Timeline →</Text>
+              </TouchableOpacity>
+            ) : null}
             {sec.undo ? (
               <TouchableOpacity onPress={() => undo(sec.undo)} disabled={!!undoing} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
                 {undoing === sec.undo ? <ActivityIndicator size="small" color={theme.muted} /> : <Text style={{ color: theme.muted, fontSize: 12, fontWeight: "800" }}>Undo</Text>}
