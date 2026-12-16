@@ -2047,7 +2047,8 @@ export default function ActiveWorkoutScreen({ onExit }) {
         type: "form_cleared",
         workoutTitle: activeRef.current?.title || activeRef.current?.session?.label || "",
         exerciseName: exercise.name,
-        cue: exercise.coachingFocus || "",
+        // Clearing means "nothing to fix" — don't save the planned focus as a cue for next time
+        cue: "",
         source: "user_clear",
       }).catch(() => {});
     } catch {
