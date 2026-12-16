@@ -841,6 +841,28 @@ function firstIncompleteSetIndex(sets = [], doneMap = {}) {
   return -1;
 }
 
+function isExerciseOpen(active, exercise) {
+  if (!exercise?.id || active?.skipped?.[exercise.id]) return false;
+  const targetSets = getDisplaySets(active, exercise).length;
+  const doneCount = Object.values(active?.done?.[exercise.id] || {}).filter(Boolean).length;
+  return doneCount < targetSets;
+}
+
+/** The exercise being trained now: the one picked with "Do now" / camera switch, else the first unfinished, unskipped one. */
+function findCurrentExerciseIndex(active) {
+  const exercises = active?.session?.exercises || [];
+  const focusId = active?.ui?.focusExerciseId;
+  const focusIdx = focusId ? exercises.findIndex((ex) => ex.id === focusId && isExerciseOpen(active, ex)) : -1;
+  return focusIdx >= 0 ? focusIdx : exercises.findIndex((ex) => isExerciseOpen(active, ex));
+}
+
+function findNextOpenExercise(active, currentId) {
+  const exercises = active?.session?.exercises || [];
+  const idx = exercises.findIndex((ex) => ex.id === currentId);
+  const after = exercises.slice(idx + 1).find((ex) => isExerciseOpen(active, ex));
+  return after || exercises.slice(0, Math.max(0, idx)).find((ex) => isExerciseOpen(active, ex)) || null;
+}
+
 function getLatestCueForExercise(exerciseId, techniqueReviews, gymMonitorState, policyCue = "") {
   const review = techniqueReviews?.[exerciseId];
   if (review?.nextSetCue) return review.nextSetCue;
@@ -1250,6 +1272,11 @@ export default function ActiveWorkoutScreen({ onExit }) {
     fontSize: 13,
   },
 
+  heroSkipRow: {
+    flexDirection: "row",
+    gap: 10,
+    marginTop: 14,
+  },
   heroActionRow: {
     flexDirection: "row",
     alignItems: "center",
@@ -3075,6 +3102,54 @@ export default function ActiveWorkoutScreen({ onExit }) {
     setPickerMode("add");
   };
 
+  // Train this exercise now (also un-skips it). Reps already counted stay with the set in progress.
+  const focusExercise = async (exerciseId) => {
+    if (!exerciseId) return;
+    await patchActive((prev) => {
+      const skipped = { ...(prev.skipped || {}) };
+      delete skipped[exerciseId];
+      return { ...prev, skipped, ui: { ...(prev.ui || {}), focusExerciseId: exerciseId } };
+    });
+    setExpandedId(exerciseId);
+  };
+
+  // Skip the rest of an exercise without deleting what was logged; it can be resumed with "Do now".
+  const skipExercise = async (exerciseId) => {
+    const curr = activeRef.current;
+    const exercise = (curr?.session?.exercises || []).find((ex) => ex.id === exerciseId);
+    if (!exercise) return;
+    let nextEx = null;
+    await patchActive((prev) => {
+      const ui = { ...(prev.ui || {}) };
+      if (ui.focusExerciseId === exerciseId) delete ui.focusExerciseId;
+      const next = { ...prev, skipped: { ...(prev.skipped || {}), [exerciseId]: true }, ui };
+      nextEx = findNextOpenExercise(next, exerciseId);
+      return next;
+    });
+    stopAutoRest();
+    resetRepCounter(repCounterRef.current, nextEx?.name || "");
+    configureForExercise(repCounterRef.current, nextEx?.name || "");
+    liveSetCoachRef.current = null;
+    monitorPhaseRef.current = "resting";
+    setMonitorPhase("resting");
+    setLiveMonitorReps(0);
+    if (nextEx?.id) setExpandedId(nextEx.id);
+    Haptics.selectionAsync().catch(() => {});
+    speakInSetCue(`Skipped ${exercise.name}.${nextEx ? ` Next: ${nextEx.name}.` : ""}`, "cue").catch(() => {});
+  };
+
+  // Camera saw a different planned exercise than the current one (e.g. rows instead of pulldowns)
+  const handleCameraExerciseSwitch = (detectedName) => {
+    const list = activeRef.current?.session?.exercises || [];
+    const match = list.find((e) => cleanText(e.name).toLowerCase() === cleanText(detectedName).toLowerCase());
+    if (!match || match.id === currentExerciseRef.current?.id) return;
+    // Keep reps counted so far and credit them to the exercise actually being done
+    if (repCounterRef.current) repCounterRef.current.exerciseName = match.name || "";
+    currentExerciseRef.current = match;
+    focusExercise(match.id);
+    speakInSetCue(`Looks like ${match.name}. Switching to it.`, "cue").catch(() => {});
+  };
+
   const confirmRemoveExercise = (exerciseId) => {
     Alert.alert("Remove exercise?", "This will remove the exercise and its logged sets from the active session.", [
       { text: "Cancel", style: "cancel" },
@@ -4035,15 +4110,11 @@ export default function ActiveWorkoutScreen({ onExit }) {
     0
   );
   const totalTargetSets = exercises.reduce((sum, exercise) => sum + getDisplaySets(active, exercise).length, 0);
-  const currentExerciseIndexRaw = exercises.findIndex((exercise) => {
-    const targetSets = getDisplaySets(active, exercise).length;
-    const doneCount = Object.values(active.done?.[exercise.id] || {}).filter(Boolean).length;
-    return doneCount < targetSets;
-  });
+  const currentExerciseIndexRaw = findCurrentExerciseIndex(active);
   const currentExerciseIndex = currentExerciseIndexRaw >= 0 ? currentExerciseIndexRaw : Math.max(0, exercises.length - 1);
   const currentExercise = exercises[currentExerciseIndex] || null;
   currentExerciseRef.current = currentExercise;
-  const nextExercise = currentExerciseIndex >= 0 ? exercises[currentExerciseIndex + 1] || null : null;
+  const nextExercise = findNextOpenExercise(active, currentExercise?.id);
   const completionRatio = totalTargetSets > 0 ? completedSets / totalTargetSets : 0;
   const currentSnapshot = currentExercise ? snapshots[cleanText(currentExercise.name).toLowerCase()] : null;
   const currentSuggestion = currentExercise ? suggestFromSnapshot(currentSnapshot, planGoal) : null;
@@ -4628,6 +4699,17 @@ export default function ActiveWorkoutScreen({ onExit }) {
             </View>
           </View>
 
+          {currentExercise ? (
+            <View style={styles.heroSkipRow}>
+              <TouchableOpacity style={[styles.actionChip, { flex: 1 }]} onPress={() => skipExercise(currentExercise.id)}>
+                <Text style={styles.actionChipText}>Skip exercise</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={[styles.actionChipPrimary, { flex: 1 }]} onPress={() => startReplaceExercise(currentExercise.id)}>
+                <Text style={styles.actionChipPrimaryText}>Swap exercise</Text>
+              </TouchableOpacity>
+            </View>
+          ) : null}
+
           <View style={styles.heroActionRow}>
             {currentExercise && currentCoachCta ? (
               <TouchableOpacity
@@ -4685,10 +4767,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
             captureAndAnalyze(currentExercise, sets, doneMap);
           } : null}
           sessionExercises={exercises.map(e => ({ id: e.id, name: e.name }))}
-          onExerciseSwitch={(detectedName) => {
-            const match = exercises.find(e => e.name?.toLowerCase() === detectedName?.toLowerCase());
-            if (match) setExpandedId(match.id);
-          }}
+          onExerciseSwitch={handleCameraExerciseSwitch}
         />
 
         {exercises.map((exercise, exIndex) => {
@@ -5102,6 +5181,11 @@ export default function ActiveWorkoutScreen({ onExit }) {
                     <TouchableOpacity style={styles.actionChipPrimary} onPress={() => startReplaceExercise(exercise.id)}>
                       <Text style={styles.actionChipPrimaryText}>Swap</Text>
                     </TouchableOpacity>
+                    {!isCurrentExercise && (active.skipped?.[exercise.id] || isExerciseOpen(active, exercise)) ? (
+                      <TouchableOpacity style={styles.actionChipPrimary} onPress={() => focusExercise(exercise.id)}>
+                        <Text style={styles.actionChipPrimaryText}>{active.skipped?.[exercise.id] ? "Resume" : "Do now"}</Text>
+                      </TouchableOpacity>
+                    ) : null}
                     <TouchableOpacity
                       style={styles.actionChip}
                       onPress={() => setShowExtraToolsId((prev) => (prev === exercise.id ? "" : exercise.id))}
