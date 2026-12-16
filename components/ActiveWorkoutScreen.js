@@ -1962,6 +1962,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
   const loadRaisedRef = useRef(new Set());
   const dismissRestModalRef = useRef(null);
   const watchFailuresRef = useRef(0);
+  const lastCameraSwitchRef = useRef("");
   const watchBusyRef = useRef(false);
   const monitorPhaseRef = useRef("idle");
   const consecutiveRestCountRef = useRef(0);
@@ -3259,6 +3260,13 @@ export default function ActiveWorkoutScreen({ onExit }) {
     const list = activeRef.current?.session?.exercises || [];
     const match = list.find((e) => cleanText(e.name).toLowerCase() === cleanText(detectedName).toLowerCase());
     if (!match || match.id === currentExerciseRef.current?.id) return;
+    // Only to an exercise that still has sets to do (switching to a finished one lost the reps and
+    // ticked the old exercise's set), and at most once per set
+    const curr = activeRef.current;
+    if (!curr || firstIncompleteSetIndex(getDisplaySets(curr, match), curr.done?.[match.id] || {}) < 0) return;
+    const setKey = `${monitorPhaseRef.current}:${restToken}`;
+    if (lastCameraSwitchRef.current === setKey) return;
+    lastCameraSwitchRef.current = setKey;
     // Keep reps counted so far and credit them to the exercise actually being done
     if (repCounterRef.current) repCounterRef.current.exerciseName = match.name || "";
     currentExerciseRef.current = match;
