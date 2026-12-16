@@ -1955,6 +1955,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
   const absentCountRef = useRef(0);
   // Delayed coach actions (form snapshot, weight prompt) — cleared when the session ends
   const coachTimeoutsRef = useRef([]);
+  const markSetBusyRef = useRef(new Set());
   const watchBusyRef = useRef(false);
   const monitorPhaseRef = useRef("idle");
   const consecutiveRestCountRef = useRef(0);
@@ -2605,15 +2606,27 @@ export default function ActiveWorkoutScreen({ onExit }) {
 
   const markSetDone = async (exercise, setIndex, options = {}) => {
     const { fromVision = false } = options;
+    // One toggle per set at a time: a double tap, or a tap while the camera is logging the same set,
+    // would otherwise tick it and untick it again
+    const busyKey = `${exercise?.id}:${setIndex}`;
+    if (markSetBusyRef.current.has(busyKey)) return;
+    const wasDone = !!(activeRef.current || active)?.done?.[exercise?.id]?.[setIndex];
+    // The camera only ever ticks sets on
+    if (fromVision && wasDone) return;
+    markSetBusyRef.current.add(busyKey);
+    try {
     let sets = getDisplaySets(activeRef.current || active, exercise);
     let setLike = sets[setIndex];
     let toggledOn = false;
     let nextDoneMap = {};
 
-    // Auto-log live engine count before marking complete
-    const engineApply = await applyEngineRepsToSet(exercise, setIndex, {
-      source: fromVision ? "live_engine_vision" : "live_engine",
-    });
+    // Auto-log live engine count before marking complete (not when unticking — that would write the
+    // current set's live count onto an earlier set)
+    const engineApply = wasDone
+      ? { applied: false, reps: 0 }
+      : await applyEngineRepsToSet(exercise, setIndex, {
+        source: fromVision ? "live_engine_vision" : "live_engine",
+      });
     if (engineApply.applied && engineApply.sets) {
       sets = engineApply.sets;
       setLike = sets[setIndex] || setLike;
@@ -2655,6 +2668,8 @@ export default function ActiveWorkoutScreen({ onExit }) {
         },
       };
     });
+    // The toggle itself is done; the coaching below can take a while and shouldn't block an untick
+    markSetBusyRef.current.delete(busyKey);
 
     if (toggledOn) {
       const snapshot = snapshots[cleanText(exercise?.name).toLowerCase()] || null;
@@ -2879,6 +2894,9 @@ export default function ActiveWorkoutScreen({ onExit }) {
         [exercise.id]: null,
       }));
     }
+    } finally {
+      markSetBusyRef.current.delete(busyKey);
+    }
   };
 
   const markSetsDone = async (exercise, setIndices) => {
@@ -3035,19 +3053,30 @@ export default function ActiveWorkoutScreen({ onExit }) {
   };
 
   const updateSetField = async (exercise, setIndex, field, value) => {
-    const baseSets = getDisplaySets(active, exercise);
-    const nextSets = baseSets.map((s, i) =>
-      i !== setIndex
-        ? s
-        : {
-            ...s,
-            [field]: field === "rest" ? value.replace(/[^0-9]/g, "") : field === "tut" ? value.replace(/[^0-9\-]/g, "") : value,
-            // A typed weight is the athlete's call: auto-adjust and camera reads leave it alone
-            ...(field === "weight" && String(value).trim()
-              ? { weightSource: "user", weightConfidence: "confirmed", weightLabel: `${String(value).trim()}kg` }
-              : {}),
-          }
-    );
+    const baseSets = getDisplaySets(activeRef.current || active, exercise);
+    const nextSets = baseSets.map((s, i) => {
+      if (i !== setIndex) return s;
+      const next = {
+        ...s,
+        [field]: field === "rest" ? value.replace(/[^0-9]/g, "") : field === "tut" ? value.replace(/[^0-9\-]/g, "") : value,
+        // A typed weight is the athlete's call: auto-adjust and camera reads leave it alone
+        ...(field === "weight" && String(value).trim()
+          ? { weightSource: "user", weightConfidence: "confirmed", weightLabel: `${String(value).trim()}kg` }
+          : {}),
+      };
+      // History, PRs and progression read completedReps/completedWeight first, so a hand fix to a
+      // logged set (e.g. a camera count) has to land there too
+      const typed = parseFloat(String(value).replace(/[^0-9.]/g, ""));
+      if (field === "reps" && s.completedReps != null) {
+        next.completedReps = Number.isFinite(typed) ? Math.round(typed) : null;
+        next.liveEngineReps = null;
+        next.repsSource = "user";
+      }
+      if (field === "weight" && s.completedWeight != null) {
+        next.completedWeight = Number.isFinite(typed) ? typed : null;
+      }
+      return next;
+    });
 
     await patchActive((prev) => ({
       ...prev,
@@ -4211,6 +4240,17 @@ export default function ActiveWorkoutScreen({ onExit }) {
   }
 
   if (!active) {
+    // Finishing clears the active workout, so the summary has to show from here
+    if (completionData) {
+      return (
+        <View style={styles.center}>
+          <WorkoutCompleteModal
+            data={completionData}
+            onDone={() => { setCompletionData(null); onExit?.(); }}
+          />
+        </View>
+      );
+    }
     return (
       <View style={styles.center}>
         <Text style={{ color: MUTED }}>No active workout found.</Text>
