@@ -1958,6 +1958,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
   // Delayed coach actions (form snapshot, weight prompt) — cleared when the session ends
   const coachTimeoutsRef = useRef([]);
   const markSetBusyRef = useRef(new Set());
+  const loadRaisedRef = useRef(new Set());
   const watchBusyRef = useRef(false);
   const monitorPhaseRef = useRef("idle");
   const consecutiveRestCountRef = useRef(0);
@@ -2718,6 +2719,12 @@ export default function ActiveWorkoutScreen({ onExit }) {
           rpe: camRpe || (Number(loggedSet.rpe) > 0 ? Number(loggedSet.rpe) : null),
           coachAction: coachResult?.action || null,
         });
+        // At most one automatic increase per exercise per session: a camera effort read can call a hard
+        // set easy, and raising after every set lets the weight creep up set after set
+        if (loadPlan.deltaKg > 0) {
+          if (loadRaisedRef.current.has(exercise.id)) loadPlan.deltaKg = 0;
+          else loadRaisedRef.current.add(exercise.id);
+        }
         const adapted = adaptRemainingSets(sets, nextDoneMap, setIndex, { loggedWeight, deltaKg: loadPlan.deltaKg });
         if (adapted.changed) {
           sets = adapted.sets;
