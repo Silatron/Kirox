@@ -1884,6 +1884,8 @@ export default function ActiveWorkoutScreen({ onExit }) {
   const sessionFaultsRef = useRef({});
   const [activeRestExerciseId, setActiveRestExerciseId] = useState("");
   const [restModalVisible, setRestModalVisible] = useState(false);
+  // Bumped every time a rest starts, so the countdown restarts even if the rest sheet never closed
+  const [restToken, setRestToken] = useState(0);
   const [restTotal, setRestTotal] = useState(75);
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [interExTimer, setInterExTimer] = useState(null); // { exerciseId, endsAtMs }
@@ -2148,6 +2150,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
               setRestTotal(Number(restTimer.totalSeconds) || remaining);
               setActiveRestExerciseId(restTimer.exerciseId || null);
               setRestModalVisible(true);
+              setRestToken((n) => n + 1);
             } else if (restTimer.startedAt) {
               // Rest already finished while away — still feed real rest into next set coach
               lastActualRestSecondsRef.current = Math.max(
@@ -2305,14 +2308,19 @@ export default function ActiveWorkoutScreen({ onExit }) {
     }, 250);
 
     return () => clearInterval(restTimerRef.current);
-  }, [restModalVisible]);
+  }, [restModalVisible, restToken]);
 
+  // Rest finished: announce once per rest, then close the sheet.
+  // (gymMonitorState changes constantly — read it via ref so it doesn't re-trigger the voice.)
+  const gymMonitorStateRef = useRef(null);
+  gymMonitorStateRef.current = gymMonitorState;
   useEffect(() => {
     if (restRemaining <= 0 && activeRestExerciseId) {
-      if (soundEnabled) {
+      const readyKey = `${activeRestExerciseId}_${restToken}`;
+      if (soundEnabled && lastSpokenReadyKeyRef.current !== readyKey) {
+        lastSpokenReadyKeyRef.current = readyKey;
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-        const cue = gymMonitorState?.lastCue || "";
-        speakRestReady(cue).catch(() => {});
+        speakRestReady(gymMonitorStateRef.current?.lastCue || "").catch(() => {});
       }
       const t = setTimeout(() => {
         setActiveRestExerciseId("");
@@ -2320,7 +2328,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
       }, 2500);
       return () => clearTimeout(t);
     }
-  }, [restRemaining, activeRestExerciseId, soundEnabled, gymMonitorState]);
+  }, [restRemaining, activeRestExerciseId, soundEnabled, restToken]);
 
   useEffect(() => {
     if (!interExTimer || !interExEndsAtRef.current) {
@@ -2672,6 +2680,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
       setRestChatHistory([]);
       setRestAskText("");
       setRestModalVisible(true);
+      setRestToken((n) => n + 1);
       // Persist rest so leave/resume keeps the countdown
       patchActive((prev) => ({
         ...prev,
@@ -2877,6 +2886,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
 
     // Start rest timer and open modal
     const rest = getRecommendedRestSeconds(setLike, coachResult);
+    restStartedAtRef.current = Date.now();
     restEndsAtRef.current = Date.now() + rest * 1000;
     setRestRemaining(rest);
     setRestTotal(rest);
@@ -2884,6 +2894,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
     setRestChatHistory([]);
     setRestAskText("");
     setRestModalVisible(true);
+    setRestToken((n) => n + 1);
 
     // Gym Monitor: save rest state and speak if enabled
     const _gmsPolicyCue = setPolicy?.liveCue || setPolicy?.nextSetRecommendation || "";
@@ -3162,10 +3173,13 @@ export default function ActiveWorkoutScreen({ onExit }) {
 
     if (action.type === "rest") {
       const seconds = Math.max(15, Number(action.secondsToAdd || coach?.recommendedRestSeconds || 30));
+      restStartedAtRef.current = Date.now();
+      restEndsAtRef.current = Date.now() + seconds * 1000;
       setRestRemaining(seconds);
       setRestTotal(seconds);
       setActiveRestExerciseId(exercise.id);
       setRestModalVisible(true);
+      setRestToken((n) => n + 1);
       Haptics.selectionAsync().catch(() => {});
       return;
     }
