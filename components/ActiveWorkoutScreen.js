@@ -74,7 +74,7 @@ import {
 import Svg, { Circle, Line, Rect } from "react-native-svg";
 import { loadCoachAudioSettings, saveCoachAudioSettings } from "./coachAudioStore";
 import { speakInSetCue, speakRestStarted, speakRestReady, speakListenNow } from "./coachAudioEngine";
-import { createLiveSetCoach, onLiveRep, summariseLiveSet } from "../lib/liveSetCoach";
+import { createLiveSetCoach, onLiveRep, summariseLiveSet, planNextSetLoad, adaptRemainingSets } from "../lib/liveSetCoach";
 import { loadGymMonitorSettings, saveGymMonitorSettings, loadGymMonitorState, saveGymMonitorState, clearGymMonitorState } from "./gymMonitorStore";
 import GymMonitorPanel from "./GymMonitorPanel";
 import { reolinkSnap, reolinkLogin } from "../lib/reolinkClient";
@@ -2656,6 +2656,38 @@ export default function ActiveWorkoutScreen({ onExit }) {
         console.log("evaluateSet failed", e);
       }
 
+      // Adapt the rest of this exercise to how that set went — no tap needed when training hands-free
+      let nextSetLine = "";
+      try {
+        const loggedSet = sets[setIndex] || {};
+        const live = liveSetResultRef.current;
+        const camRpe = live?.rpe && live.exerciseId === exercise.id && Date.now() - live.at < 120000 ? live.rpe : null;
+        const loggedWeight = loggedSet.completedWeight || loggedSet.weight;
+        const loadPlan = planNextSetLoad({
+          loggedWeight,
+          loggedReps: loggedSet.completedReps || loggedSet.reps,
+          targetReps: loggedSet.plannedReps || exercise.sets?.[setIndex]?.reps || "",
+          rpe: camRpe || (Number(loggedSet.rpe) > 0 ? Number(loggedSet.rpe) : null),
+          coachAction: coachResult?.action || null,
+        });
+        const adapted = adaptRemainingSets(sets, nextDoneMap, setIndex, { loggedWeight, deltaKg: loadPlan.deltaKg });
+        if (adapted.changed) {
+          sets = adapted.sets;
+          await patchActive((prev) => ({
+            ...prev,
+            sessionEdits: {
+              ...(prev.sessionEdits || {}),
+              [exercise.id]: { ...(prev.sessionEdits?.[exercise.id] || {}), sets: adapted.sets },
+            },
+          }));
+        }
+        if (adapted.nextWeight != null && loadPlan.deltaKg !== 0) {
+          nextSetLine = `Next set ${adapted.nextWeight} kilos, ${loadPlan.reason}.`;
+        }
+      } catch (e) {
+        console.log("adaptRemainingSets failed", e);
+      }
+
       // Fire async AI set coaching (exercise-rule + fault escalation aware)
       const aiKey = `${exercise.id}_${setIndex}`;
       setActiveRestSetIndex(setIndex);
@@ -2758,7 +2790,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
           : _gmCue;
         const live = liveSetResultRef.current;
         const lead = live?.summary && live.exerciseId === exercise.id && Date.now() - live.at < 120000 ? live.summary : "";
-        speakRestStarted(rest, speakLine, lead).catch(() => {});
+        speakRestStarted(rest, speakLine, lead, nextSetLine).catch(() => {});
       }
 
       // Gym Monitor: auto-capture form snapshot when set is logged
@@ -2973,6 +3005,10 @@ export default function ActiveWorkoutScreen({ onExit }) {
         : {
             ...s,
             [field]: field === "rest" ? value.replace(/[^0-9]/g, "") : field === "tut" ? value.replace(/[^0-9\-]/g, "") : value,
+            // A typed weight is the athlete's call: auto-adjust and camera reads leave it alone
+            ...(field === "weight" && String(value).trim()
+              ? { weightSource: "user", weightConfidence: "confirmed", weightLabel: `${String(value).trim()}kg` }
+              : {}),
           }
     );
 

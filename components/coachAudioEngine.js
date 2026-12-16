@@ -61,13 +61,15 @@ export async function speakInSetCue(text, priority = "cue") {
   await speakCoach(text, { rate: Math.max(0.95, settings?.voiceRate ?? 0.9) });
 }
 
-export async function speakRestStarted(seconds, cue = "", lead = "") {
+export async function speakRestStarted(seconds, cue = "", lead = "", nextSet = "") {
   const settings = await loadCoachAudioSettings().catch(() => null);
   if (!shouldSpeakForEvent(settings, "rest_start")) return;
 
   const sec = Number(seconds) || 0;
   // lead = live set read-out ("Set done: 8 reps, about RPE 8…") when the camera tracked the set
   let text = lead ? `${truncate(lead, 110)} Rest ${sec} seconds.` : `Set logged. Rest ${sec} seconds.`;
+  // nextSet = adjusted load for the next set ("Next set 65 kilos.")
+  if (nextSet) text += ` ${truncate(nextSet, 60)}`;
 
   if (cue && settings?.mode === "full_coach") {
     const shortCue = truncate(cue, 60);
