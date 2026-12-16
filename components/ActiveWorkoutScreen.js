@@ -2659,16 +2659,8 @@ export default function ActiveWorkoutScreen({ onExit }) {
             lastIssue: setPolicy?.lastIssue || "",
             escalated: !!setPolicy?.isEscalated,
           };
-          // Only track real AI technique cues toward escalation — not pure defaults
-          if (result.formCue || result.note) {
-            recordFeedbackFaults(exercise, {
-              formCue: result.formCue || "",
-              feedback: result.feedback,
-              overall: result.note || result.feedback || "",
-              corrections: result.formCue ? [result.formCue] : [],
-              nextSetCue: result.formCue || "",
-            });
-          }
+          // This coaching is worked out from the numbers, not from the camera,
+          // so it is shown as a cue but never recorded as a form fault.
           setAiSetCoach((prev) => ({ ...prev, [aiKey]: enriched }));
         })
         .catch(() => {})
@@ -2875,15 +2867,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
           lastIssue: setPolicy?.lastIssue || "",
           escalated: !!setPolicy?.isEscalated,
         };
-        if (result.formCue || result.note) {
-          recordFeedbackFaults(exercise, {
-            formCue: result.formCue || "",
-            feedback: result.feedback,
-            overall: result.note || result.feedback || "",
-            corrections: result.formCue ? [result.formCue] : [],
-            nextSetCue: result.formCue || "",
-          });
-        }
+        // Numbers-only coaching: shown as a cue, never recorded as a form fault
         setAiSetCoach((prev) => ({ ...prev, [aiKey]: enriched }));
       })
       .catch(() => {})
