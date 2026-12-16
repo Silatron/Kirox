@@ -40,6 +40,7 @@ import {
 import { rpeColor, rpeLabel } from "../lib/periodizationEngine";
 import { buildWeeklyReview } from "../lib/weeklyReviewEngine";
 import { useSyncStatus } from "../lib/syncStatus";
+import { parseAIResponse } from "../lib/aiActions";
 import { analyzeFormFromVideo, analyzeFormFromImage, classifyGymActivity, askCoach, getSetCoaching, identifyLoadFromImage } from "./aiHelper";
 import {
   configureForExercise,
@@ -4398,14 +4399,27 @@ export default function ActiveWorkoutScreen({ onExit }) {
     try {
       const exName = restExercise?.name || "current exercise";
       const coachMsg = restCoach?.message || "";
+      // The sets so far, so "should I go heavier?" can be answered from what was actually lifted
+      const restSets = restExercise ? getDisplaySets(activeRef.current || active, restExercise) : [];
+      const restDone = (activeRef.current || active)?.done?.[restExercise?.id] || {};
+      const setLines = restSets.map((st, i) => {
+        const w = st.completedWeight ?? st.weight;
+        const r = st.completedReps ?? st.reps;
+        return `Set ${i + 1}: ${restDone[i] ? "done" : "planned"} ${r || "?"} reps at ${w || "?"} kg${Number(st.rpe) > 0 ? `, RPE ${st.rpe}` : ""}`;
+      });
+      const review = restExercise ? techniqueReviews?.[restExercise.id] : null;
       const summary = [
         `Exercise: ${exName} (${restExercise?.group || ""})`,
         `Rest remaining: ${restRemaining}s of ${restTotal}s`,
+        ...setLines,
+        review?.nextSetCue || review?.corrections?.[0] ? `Last form note: ${review.nextSetCue || review.corrections[0]}` : "",
         coachMsg ? `Coach note: ${coachMsg}` : "",
         `Session: ${active.session?.label || ""}`,
       ].filter(Boolean).join("\n");
       const reply = await askCoach(nextHistory, "active_workout", summary);
-      setRestChatHistory(prev => [...prev, { role: "model", text: reply }]);
+      // This chat can't carry out app actions; don't show their raw markers as text
+      const { displayText } = parseAIResponse(reply);
+      setRestChatHistory(prev => [...prev, { role: "model", text: displayText || reply }]);
       setTimeout(() => restChatScrollRef.current?.scrollToEnd({ animated: true }), 100);
     } catch {
       setRestChatHistory(prev => [...prev, { role: "model", text: "Couldn't reach the coach right now. Try again." }]);
