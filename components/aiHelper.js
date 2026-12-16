@@ -1088,7 +1088,8 @@ Return ONLY JSON: {"exercise": "exact name or null", "confidence": "high|medium|
       "You are a gym exercise identification AI. Identify exercises accurately from photos.",
       { responseMimeType: "application/json", temperature: 0.1, maxOutputTokens: 120, timeoutMs: 8000 }
     );
-    const p = typeof text === "string" ? JSON.parse(text) : text;
+    // Tolerate fenced or slightly wrapped JSON — a parse error otherwise turns the feature off
+    const p = (typeof text === "string" ? extractJson(text) : text) || {};
     return { exercise: p?.exercise || null, confidence: p?.confidence || "low", formNote: p?.formNote || null };
   } catch {
     return { exercise: null, confidence: "low", formNote: null };
@@ -1339,7 +1340,8 @@ Confidence rules:
     const text = await callGeminiParts(
       [{ text: prompt }, { inlineData: { mimeType, data: base64 } }],
       "You are a gym activity and rep-phase classifier. Respond only with the JSON object described.",
-      { responseMimeType: "application/json", temperature: 0.1, maxOutputTokens: 160, timeoutMs: 5000 }
+      // Full-size IP camera frames often take longer than 5 s to upload and classify
+      { responseMimeType: "application/json", temperature: 0.1, maxOutputTokens: 160, timeoutMs: 8000 }
     );
     const parsed = extractJson(text) || {};
     const phase = ["exercising", "resting", "absent", "unknown"].includes(parsed.phase)
