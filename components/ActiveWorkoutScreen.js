@@ -5,6 +5,7 @@ import { CameraView, useCameraPermissions } from "expo-camera";
 import * as FileSystem from "expo-file-system/legacy";
 import * as Location from "expo-location";
 import * as Speech from "expo-speech";
+import * as KeepAwake from "expo-keep-awake";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTheme } from "../contexts/ThemeContext";
 import {
@@ -73,7 +74,7 @@ import {
 
 import Svg, { Circle, Line, Rect } from "react-native-svg";
 import { loadCoachAudioSettings, saveCoachAudioSettings } from "./coachAudioStore";
-import { speakInSetCue, speakRestStarted, speakRestReady, speakListenNow } from "./coachAudioEngine";
+import { speakInSetCue, speakRestStarted, speakRestReady, speakListenNow, speakFormCue, stopCoachSpeech } from "./coachAudioEngine";
 import { createLiveSetCoach, onLiveRep, summariseLiveSet, planNextSetLoad, adaptRemainingSets } from "../lib/liveSetCoach";
 import { loadGymMonitorSettings, saveGymMonitorSettings, loadGymMonitorState, saveGymMonitorState, clearGymMonitorState } from "./gymMonitorStore";
 import GymMonitorPanel from "./GymMonitorPanel";
@@ -1947,6 +1948,13 @@ export default function ActiveWorkoutScreen({ onExit }) {
   const presenceRef = useRef({ seenSince: 0, goneSince: 0, announced: false });
   const cameraRef = useRef(null);
   const watchIntervalRef = useRef(null);
+  // Bumped on every start/stop so an in-flight camera check from an old loop is dropped
+  const watchGenRef = useRef(0);
+  // First pose rep while resting — only becomes a set once a second rep follows
+  const pendingFirstRepRef = useRef(null);
+  const absentCountRef = useRef(0);
+  // Delayed coach actions (form snapshot, weight prompt) — cleared when the session ends
+  const coachTimeoutsRef = useRef([]);
   const watchBusyRef = useRef(false);
   const monitorPhaseRef = useRef("idle");
   const consecutiveRestCountRef = useRef(0);
@@ -2228,8 +2236,12 @@ export default function ActiveWorkoutScreen({ onExit }) {
     loadGymMonitorState().then(setGymMonitorState).catch(() => {});
     // Cleanup: clear intervals on unmount using refs directly (functions defined later)
     return () => {
+      watchGenRef.current += 1;
       clearInterval(watchIntervalRef.current);
       clearInterval(autoRestIntervalRef.current);
+      coachTimeoutsRef.current.forEach(clearTimeout);
+      coachTimeoutsRef.current = [];
+      stopCoachSpeech();
     };
   }, []);
 
@@ -2237,17 +2249,29 @@ export default function ActiveWorkoutScreen({ onExit }) {
     activeRef.current = active;
   }, [active]);
 
+  // Phone on a stand: don't let the screen lock mid-workout while the camera coach is on —
+  // a locked screen pauses the camera and body tracking
+  useEffect(() => {
+    if (!gymMonitorSettings?.enabled) return;
+    const tag = "kirox-live-train";
+    KeepAwake.activateKeepAwakeAsync(tag).catch(() => {});
+    return () => { KeepAwake.deactivateKeepAwake(tag).catch(() => {}); };
+  }, [gymMonitorSettings?.enabled]);
+
   // Start/stop the camera watch loop based on monitoring enabled + source readiness
   useEffect(() => {
     const isIpCam = gymMonitorSettings?.cameraSource === "ip_camera";
-    const sourceReady = isIpCam ? !!gymMonitorSettings?.ipCameraUrl : cameraReady;
+    // The camera settings store the address as ipAddress (ipCameraUrl is the old field)
+    const sourceReady = isIpCam ? !!getCamConfig(gymMonitorSettings).baseUrl : cameraReady;
+    // New camera details: log in again on the next snapshot
+    reolinkCaptureTokenRef.current = null;
     if (gymMonitorSettings?.enabled && sourceReady) {
       startWatchLoop();
     } else {
       stopWatchLoop();
     }
     return stopWatchLoop;
-  }, [gymMonitorSettings?.enabled, gymMonitorSettings?.cameraSource, gymMonitorSettings?.ipCameraUrl, cameraReady]);
+  }, [gymMonitorSettings?.enabled, gymMonitorSettings?.cameraSource, gymMonitorSettings?.ipAddress, gymMonitorSettings?.username, gymMonitorSettings?.password, gymMonitorSettings?.channel, cameraReady]);
 
   useEffect(() => {
     if (!expandedId) return;
@@ -2795,9 +2819,12 @@ export default function ActiveWorkoutScreen({ onExit }) {
 
       // Gym Monitor: auto-capture form snapshot when set is logged
       if (gymMonitorSettings?.enabled && cameraReady) {
-        setTimeout(() => captureAndAnalyze(exercise, sets, nextDoneMap, {
-          completedReps: engineApply.applied ? engineApply.reps : undefined,
-        }), 800);
+        coachTimeoutsRef.current.push(setTimeout(() => {
+          if (finishingRef.current) return;
+          captureAndAnalyze(exercise, sets, nextDoneMap, {
+            completedReps: engineApply.applied ? engineApply.reps : undefined,
+          });
+        }, 800));
       }
 
       // Reset engine for the next set of this lift
@@ -2813,14 +2840,17 @@ export default function ActiveWorkoutScreen({ onExit }) {
         const setAfter = (engineApply.sets || sets)?.[setIndex];
         const hasW = parseFloat(String(setAfter?.completedWeight || setAfter?.weight || "").replace(/[^0-9.]/g, "")) > 0;
         if (!hasW) {
-          setTimeout(() => {
+          coachTimeoutsRef.current.push(setTimeout(() => {
+            if (finishingRef.current) return;
+            // Queued: waits for the rest read-out to finish instead of cutting it off
             speakListenNow({
               exerciseName: exercise.name || "",
               lastSetText: engineApply.reps ? `${engineApply.reps} reps` : "",
               cue: "What weight was that? Enter kilograms on the set.",
               restRemaining: rest,
+              queue: true,
             }).catch(() => {});
-          }, 2500);
+          }, 2500));
         }
       }
 
@@ -3409,6 +3439,12 @@ export default function ActiveWorkoutScreen({ onExit }) {
     if (!activeRef.current || finishing) return;
     setFinishing(true);
     finishingRef.current = true;
+    // Coach goes quiet: no more camera checks, rest timers or cues once the session ends
+    stopWatchLoop();
+    clearInterval(autoRestIntervalRef.current);
+    coachTimeoutsRef.current.forEach(clearTimeout);
+    coachTimeoutsRef.current = [];
+    stopCoachSpeech();
 
     try {
       clearInterval(sessionTimerRef.current);
@@ -3599,15 +3635,17 @@ export default function ActiveWorkoutScreen({ onExit }) {
   };
 
   // ── Camera watch loop — set start/end + mid-set rep engine ─────────────────
-  const startWatchLoop = () => {
+  const startWatchLoop = (overrideMs = 0) => {
     clearInterval(watchIntervalRef.current);
-    const intervalMs = monitorPhaseRef.current === "exercising" ? 2800 : 6000;
+    watchGenRef.current += 1;
+    const gen = watchGenRef.current;
+    const intervalMs = overrideMs || (monitorPhaseRef.current === "exercising" ? 2800 : 6000);
     watchIntervalMsRef.current = intervalMs;
 
     watchIntervalRef.current = setInterval(async () => {
       const isIpCam = gymMonitorSettings?.cameraSource === "ip_camera";
       if (!isIpCam && (!cameraRef.current || !cameraReady)) return;
-      if (isIpCam && !gymMonitorSettings?.ipCameraUrl) return;
+      if (isIpCam && !getCamConfig(gymMonitorSettings).baseUrl) return;
       if (watchBusyRef.current) return;
       // On-device body tracking is live — it handles reps and set start/end
       if (!isIpCam && isPoseLive(repCounterRef.current)) return;
@@ -3627,9 +3665,28 @@ export default function ActiveWorkoutScreen({ onExit }) {
           recentIssues: watchFaults.recentIssues || [],
           faultCounts: watchFaults.faultCounts || {},
         });
+        // Loop was stopped or restarted (or the workout finished) while we waited on the AI
+        if (gen !== watchGenRef.current || finishingRef.current) return;
         const phase = activity.phase;
 
         const prev = monitorPhaseRef.current;
+
+        // Nobody in view for a while: check every 15 s instead of every 6 s (each check is an AI call)
+        if (phase === "absent" && prev !== "exercising") {
+          absentCountRef.current += 1;
+          if (absentCountRef.current >= 3 && watchIntervalMsRef.current !== 15000) {
+            watchIntervalMsRef.current = 15000;
+            startWatchLoop(15000);
+            return;
+          }
+        } else if (phase === "exercising" || phase === "resting") {
+          absentCountRef.current = 0;
+          if (watchIntervalMsRef.current === 15000 && phase === "resting") {
+            watchIntervalMsRef.current = 6000;
+            startWatchLoop(6000);
+            return;
+          }
+        }
 
         // Mid-set rep engine (same as Live Coach)
         const repResult = processObservation(repCounterRef.current, {
@@ -3749,6 +3806,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
   };
 
   const stopWatchLoop = () => {
+    watchGenRef.current += 1;
     clearInterval(watchIntervalRef.current);
     watchIntervalRef.current = null;
     watchBusyRef.current = false;
@@ -3883,7 +3941,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
   // Re-bound every render so it always sees current state; the camera calls it via onPoseFrameRef
   poseHandlerRef.current = ({ landmarks, t, aspect }) => {
     const ex = currentExerciseRef.current;
-    if (!ex) return;
+    if (!ex || finishingRef.current) return;
     announcePresence(Array.isArray(landmarks) && landmarks.length > 0, t);
     const counter = repCounterRef.current;
     if (cleanText(counter.exerciseName).toLowerCase() !== cleanText(ex.name).toLowerCase()) {
@@ -3893,9 +3951,23 @@ export default function ActiveWorkoutScreen({ onExit }) {
     if (completingVisionSetRef.current) return;
 
     const r = processPoseLandmarks(counter, landmarks, { nowMs: t, aspect, group: ex.group || "" });
+    const inSet = monitorPhaseRef.current === "exercising";
 
-    // Set start: first counted rep
-    if (r.repCounted && monitorPhaseRef.current !== "exercising") {
+    // One rep on its own (sitting on the bench, a sip of water, picking up the phone) isn't a set:
+    // hold it until a second rep follows, and drop it if the lifter settles or walks off first
+    if (!inSet && r.repCounted && r.repCount < 2) {
+      pendingFirstRepRef.current = r.rep || null;
+      return;
+    }
+    if (!inSet && !r.repCounted && r.repCount > 0 && (r.activity === "resting" || r.activity === "absent")) {
+      pendingFirstRepRef.current = null;
+      resetRepCounter(counter, ex.name || "");
+      configureForExercise(counter, ex.name || "");
+      return;
+    }
+
+    // Set start: second counted rep
+    if (r.repCounted && !inSet) {
       monitorPhaseRef.current = "exercising";
       setMonitorPhase("exercising");
       consecutiveRestCountRef.current = 0;
@@ -3910,6 +3982,9 @@ export default function ActiveWorkoutScreen({ onExit }) {
         targetReps: setLike.plannedReps || setLike.reps || "",
         mode: coachAudioSettings?.mode || "listen_now",
       });
+      // Feed the held first rep so effort and tempo estimates include it
+      if (pendingFirstRepRef.current) onLiveRep(liveSetCoachRef.current, pendingFirstRepRef.current, 1);
+      pendingFirstRepRef.current = null;
     }
 
     if (r.repCounted) {
@@ -3936,7 +4011,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
     if (videoAnalyzingRef.current[exercise.id]) return;
     const isIpCam = gymMonitorSettings?.cameraSource === "ip_camera";
     if (!isIpCam && (!cameraRef.current || !cameraReady)) return;
-    if (isIpCam && !gymMonitorSettings?.ipCameraUrl) return;
+    if (isIpCam && !getCamConfig(gymMonitorSettings).baseUrl) return;
 
     setVideoAnalyzing((prev) => ({ ...prev, [exercise.id]: true }));
     try {
@@ -3998,8 +4073,8 @@ export default function ActiveWorkoutScreen({ onExit }) {
         if (s) setGymMonitorState((prev) => ({ ...(prev || {}), ..._state }));
       }).catch(() => {});
 
-      if (_cue && gymMonitorSettings?.enabled) {
-        speakRestReady(_cue).catch(() => {});
+      if (_cue && gymMonitorSettings?.enabled && !finishingRef.current) {
+        speakFormCue(_cue).catch(() => {});
       }
     } catch (e) {
       // Silent fail — camera may not be ready or frame was unusable
@@ -4060,7 +4135,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
       setTechniqueReviews((prev) => ({ ...prev, [exercise.id]: enriched }));
       const _cue = enriched.nextSetCue || enriched.corrections?.[0] || enriched.overall || "";
       saveGymMonitorState({ lastCue: _cue, lastAnalysisAt: new Date().toISOString() }).catch(() => {});
-      if (_cue && gymMonitorSettings?.enabled) speakRestReady(_cue).catch(() => {});
+      if (_cue && gymMonitorSettings?.enabled) speakFormCue(_cue).catch(() => {});
     } catch (e) {
       Alert.alert("Analysis failed", e?.message || "Could not analyze clip.");
     } finally {
