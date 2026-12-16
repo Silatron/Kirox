@@ -66,6 +66,12 @@ let active = true;
 let lastFrameAt = 0;
 let lastVideoTime = -1;
 let lastEmptyPostAt = 0;
+let lastNewFrameAt = 0;
+let detectErrors = 0;
+let makeLandmarker = null;
+let rebuilding = false;
+let restarting = false;
+let lastRestartAt = 0;
 
 const post = (obj) => {
   try { window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify(obj)); } catch (e) {}
@@ -119,12 +125,26 @@ function loop() {
   requestAnimationFrame(loop);
   if (!landmarker || !active || video.readyState < 2) return;
   const now = performance.now();
-  if (now - lastFrameAt < 1000 / CFG.fps) return;
-  if (video.currentTime === lastVideoTime) return;
+  // 0.9x: requestAnimationFrame ticks every ~16.7 ms, so a strict gate lands well under the target fps
+  if (now - lastFrameAt < 900 / CFG.fps) return;
+  if (video.currentTime === lastVideoTime) {
+    // Picture frozen (camera taken by a call, app was in the background): get the camera back
+    if (lastNewFrameAt && now - lastNewFrameAt > 3000) restartCamera("stalled");
+    return;
+  }
   lastFrameAt = now;
+  lastNewFrameAt = now;
   lastVideoTime = video.currentTime;
   let res;
-  try { res = landmarker.detectForVideo(video, now); } catch (e) { return; }
+  try {
+    res = landmarker.detectForVideo(video, now);
+    detectErrors = 0;
+  } catch (e) {
+    // A lost GPU context fails every frame: rebuild on the CPU instead of going quiet
+    detectErrors += 1;
+    if (detectErrors >= 10) rebuildOnCpu(e);
+    return;
+  }
   const lm = res && res.landmarks && res.landmarks[0];
   draw(lm);
   if (lm && lm.length) {
@@ -137,16 +157,80 @@ function loop() {
   }
 }
 
+async function openCamera() {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: false,
+    video: { facingMode: { ideal: CFG.facing }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
+  });
+  stream.getVideoTracks().forEach((track) => { track.onended = () => restartCamera("ended"); });
+  video.srcObject = stream;
+  await video.play().catch(() => {});
+  await new Promise((res) => { if (video.readyState >= 2) res(); else video.onloadeddata = () => res(); });
+}
+
+async function restartCamera(reason) {
+  const now = performance.now();
+  if (restarting || now - lastRestartAt < 5000) return;
+  restarting = true;
+  lastRestartAt = now;
+  try {
+    const old = video.srcObject;
+    if (old && old.getTracks) old.getTracks().forEach((track) => { track.onended = null; try { track.stop(); } catch (e) {} });
+    await openCamera();
+    lastNewFrameAt = performance.now();
+    post({ type: "status", stage: "camera_ready", message: "", w: video.videoWidth, h: video.videoHeight, restarted: reason });
+  } catch (e) {
+    status("error", "Camera unavailable: " + (e && e.message || e));
+  } finally {
+    restarting = false;
+  }
+}
+
+async function rebuildOnCpu(err) {
+  if (rebuilding || !makeLandmarker) return;
+  rebuilding = true;
+  const old = landmarker;
+  landmarker = null;
+  try { old && old.close && old.close(); } catch (e) {}
+  try {
+    landmarker = await makeLandmarker("CPU");
+    detectErrors = 0;
+    status("ready", "", { delegate: "CPU", rebuilt: true });
+  } catch (e) {
+    status("error", "Body tracking stopped: " + (err && err.message || err));
+  } finally {
+    rebuilding = false;
+  }
+}
+
+// Coming back from the background or the lock screen: the camera stream is often dead
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") {
+    const tracks = video.srcObject && video.srcObject.getVideoTracks ? video.srcObject.getVideoTracks() : [];
+    if (!tracks.length || tracks.some((track) => track.readyState === "ended")) restartCamera("resume");
+  }
+});
+
+async function loadVision() {
+  // The library and model come from the web: one retry covers a slow gym Wi-Fi moment
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const vision = await import(CFG.cdn + "/vision_bundle.mjs");
+      const fileset = await vision.FilesetResolver.forVisionTasks(CFG.cdn + "/wasm");
+      return { vision, fileset };
+    } catch (e) {
+      lastErr = e;
+      await new Promise((res) => setTimeout(res, 2000));
+    }
+  }
+  throw lastErr;
+}
+
 async function start() {
   try {
     status("camera", "Starting camera…");
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: { facingMode: { ideal: CFG.facing }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
-    });
-    video.srcObject = stream;
-    await video.play().catch(() => {});
-    await new Promise((res) => { if (video.readyState >= 2) res(); else video.onloadeddata = () => res(); });
+    await openCamera();
     post({ type: "status", stage: "camera_ready", message: "", w: video.videoWidth, h: video.videoHeight });
   } catch (e) {
     status("error", "Camera unavailable: " + (e && e.message || e));
@@ -155,8 +239,7 @@ async function start() {
 
   try {
     status("model", "Loading body tracking…");
-    const vision = await import(CFG.cdn + "/vision_bundle.mjs");
-    const fileset = await vision.FilesetResolver.forVisionTasks(CFG.cdn + "/wasm");
+    const { vision, fileset } = await loadVision();
     const make = (delegate) => vision.PoseLandmarker.createFromOptions(fileset, {
       baseOptions: { modelAssetPath: CFG.modelUrl, delegate },
       runningMode: "VIDEO",
@@ -165,6 +248,7 @@ async function start() {
       minPosePresenceConfidence: 0.5,
       minTrackingConfidence: 0.5,
     });
+    makeLandmarker = make;
     let delegate = "GPU";
     try { landmarker = await make("GPU"); } catch (e) { delegate = "CPU"; landmarker = await make("CPU"); }
     status("ready", "", { delegate });

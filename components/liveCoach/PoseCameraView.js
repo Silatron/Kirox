@@ -16,7 +16,7 @@
  *   takePictureAsync({ quality, maxWidth }) → { base64, width, height }
  */
 
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef } from "react";
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { WebView } from "react-native-webview";
 import { buildPoseCameraHtml } from "./poseCameraHtml";
 
@@ -40,6 +40,8 @@ const PoseCameraView = forwardRef(function PoseCameraView(
   const pendingRef = useRef({});
   const nextIdRef = useRef(1);
   const readyRef = useRef(false);
+  // Bumped when Android kills the WebView's renderer, so the camera page loads again
+  const [renderGen, setRenderGen] = useState(0);
 
   // Latest callbacks without reloading the page
   const onPoseRef = useRef(onPose);
@@ -128,7 +130,7 @@ const PoseCameraView = forwardRef(function PoseCameraView(
 
   return (
     <WebView
-      key={html.length + facing + model}
+      key={`${html.length}${facing}${model}${renderGen}`}
       ref={webRef}
       style={[{ backgroundColor: "#000" }, style]}
       source={{ html, baseUrl: "https://localhost/" }}
@@ -144,6 +146,11 @@ const PoseCameraView = forwardRef(function PoseCameraView(
       androidLayerType="hardware"
       onMessage={handleMessage}
       onError={(e) => onStatusRef.current?.({ stage: "error", message: e?.nativeEvent?.description || "WebView error" })}
+      onRenderProcessGone={() => {
+        readyRef.current = false;
+        onStatusRef.current?.({ stage: "camera", message: "Restarting camera…" });
+        setRenderGen((g) => g + 1);
+      }}
     />
   );
 });
