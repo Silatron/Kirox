@@ -1375,6 +1375,8 @@ const UNCLEAR_FRAME_RE = /\b(can'?t|cannot|can not|unable to|couldn'?t) (see|tel
 export async function analyzeFormFromImage({
   base64,
   mimeType = "image/jpeg",
+  frames = null,
+  measured = [],
   exerciseName = "Exercise",
   exerciseGroup = "",
   setData = {},
@@ -1382,7 +1384,13 @@ export async function analyzeFormFromImage({
   recentIssues = [],
   faultCounts = {},
 } = {}) {
-  if (!base64) throw new Error("No image captured.");
+  // frames: [{ base64, mimeType, label }] taken during the set. A lone base64 is a photo the
+  // lifter asked for by hand.
+  const shots = Array.isArray(frames) && frames.length
+    ? frames.filter((f) => f?.base64).slice(0, 4)
+    : (base64 ? [{ base64, mimeType, label: "photo taken just now" }] : []);
+  if (!shots.length) throw new Error("No image captured.");
+  const midSet = Array.isArray(frames) && frames.length > 0;
 
   const setContext = [
     setData?.weight ? `Weight: ${setData.weight}kg` : "",
@@ -1392,15 +1400,7 @@ export async function analyzeFormFromImage({
   ].filter(Boolean).join(", ");
 
   let ruleBlock = "";
-  let policy = null;
   try {
-    policy = buildLiveCoachPolicy({
-      exerciseName,
-      group: exerciseGroup,
-      planFocus: coachingFocus,
-      recentIssues,
-      faultCounts,
-    });
     ruleBlock = formatExerciseRuleForAI(exerciseName, exerciseGroup, {
       planFocus: coachingFocus,
       recentIssues,
@@ -1410,91 +1410,104 @@ export async function analyzeFormFromImage({
     });
   } catch {
     ruleBlock = "";
-    policy = null;
   }
 
+  const measuredLines = (Array.isArray(measured) ? measured : []).filter(Boolean);
+  const frameList = shots.map((f, i) => `Image ${i + 1}: ${f.label || "during the set"}`).join("\n");
+
   const prompt = `
-You are Kirox, an expert strength and conditioning coach. You are watching a gym session via a tablet camera.
-This is a snapshot captured at the END of a set, showing the athlete's position.
+You are Kirox, a strength coach standing beside the lifter. You can't see video, so you get:
+${midSet ? "- frames the camera grabbed DURING the set, at the positions listed below" : "- one photo the lifter just asked you to look at"}
+${measuredLines.length ? "- what on-device body tracking measured on every rep" : ""}
 
 Exercise: ${exerciseName}
-${setContext ? `Set data: ${setContext}` : ""}
-${ruleBlock ? `\n${ruleBlock}` : ""}
+${setContext ? `Set: ${setContext}` : ""}
+${frameList}
+${measuredLines.length ? `\nMeasured on the set:\n${measuredLines.map((l) => `- ${l}`).join("\n")}` : ""}
+${ruleBlock ? `\nWhat to look out for on this lift (a checklist, not a list of things to report):\n${ruleBlock}` : ""}
 
-Analyse the visible body position, form, and technique for THIS lift specifically.
-Coach like a real PT: short, direct, exercise-specific. No generic encouragement ("great job", "keep it up").
-If the image is unclear, say what is uncertain — do not invent form faults or loads.
-If the same issue repeated (see last set issue / escalation), escalate: be firmer and more specific.
-Return STRICT JSON only.
+How to judge:
+- Only call a fault you can clearly see in the images or that the measurements show. Name the rep it showed on.
+- Never judge from someone standing between reps, setting up or racking. If no image shows a rep, say so.
+- Most sets don't need a correction. If nothing clearly needs fixing, leave "fault" empty. Don't invent one.
+- If the last set had the same issue (see last set issue / escalation above), be firmer and use a different cue.
+- Don't talk about changing the weight. The app makes that call.
 
+How to talk ("say"):
+- Like a good coach talking to the lifter between sets: plain spoken words, contractions, honest.
+- 1 or 2 short sentences, under 22 words. One point that matters, then what to do next set.
+- No cheerleading ("great job", "awesome", "keep it up"), no jargon ("RPE", "eccentric", "ROM"), no hedging.
+- Push them to get better. A clean set with reps left: say so and give them something to chase (a rep more, a slower way down, a pause). A breakdown: say what to fix, not that they failed.
+- Examples of the tone only: "Depth was there all set. Last two, your knees drifted in, so push them out." / "Clean, and it was still moving fast at eight. Chase ten next set."
+
+Return STRICT JSON only:
 {
-  "overall": "One sentence coaching assessment — be direct and specific to this lift",
+  "athleteVisible": true,
+  "seen": "One plain sentence on what you actually saw, naming the rep",
+  "fault": "The one fault that matters most, with the rep it showed on, or empty",
+  "positives": ["something specific done well, or empty"],
+  "say": "What you'd say to them now",
+  "nextSetCue": "2 to 5 words to remember next set, or empty",
   "score": 7,
-  "positives": ["string"],
-  "corrections": ["string"],
-  "nextSetCue": "One short focus cue for their next set",
-  "tempoNote": "One sentence on pacing/tempo vs target ${policy?.tempoLabel || "controlled tempo"} if useful, or empty string",
   "safetyFlag": false,
-  "repCount": null,
   "estimatedWeight": null,
   "weightConfidence": "none|low|medium|high",
-  "weightEvidence": "brief reason, e.g. visible dumbbell number, plate stack, or not visible",
-  "athleteVisible": true
+  "weightEvidence": "what showed the weight, or not visible"
 }
 
 Rules:
-- Only valid JSON, no markdown
-- athleteVisible: false when no person is clearly in the frame, or the image is too dark/blurry/blocked to judge form. When false, corrections must be [] and nextSetCue must be ""
-- score 1–10 (10 = perfect)
-- positives: 1–2 things done well (specific to this lift), or empty if unclear
-- corrections: 1–3 specific actionable fixes using the common faults / form cues for this exercise (empty if excellent or unclear)
-- nextSetCue: the single most important thing for next set — prefer escalation if a fault is repeating
-- tempoNote: compare to target tempo when useful; else ""
-- safetyFlag: true only if genuine injury risk visible
-- repCount: integer estimate of reps completed this set if you can infer from context (e.g. fatigue, setup position, set data), else null
-- estimatedWeight: number in kg only if a dumbbell label, plate stack, machine stack, or bar loading is clearly visible; otherwise null
-- weightConfidence: "high" only for readable numbers or obvious plate math, "medium" for likely plate math, "low" for rough visual estimate, "none" when not visible
-- weightEvidence: short explanation of what was visible or why weight could not be identified
-- Mention weight/reps only if present in set data or clearly visible
-- If image is too dark or unclear, say so in overall and score 5
+- athleteVisible: false when no image shows a person doing a rep clearly enough to judge (empty frame, too dark, blocked). Then fault, say and nextSetCue are "".
+- score 1-10 for the form you could see (10 = textbook).
+- safetyFlag: true only for a real injury risk you can see.
+- estimatedWeight: kg, only when a dumbbell number, plate stack or machine pin is clearly readable; otherwise null.
   `.trim();
 
+  const parts = [{ text: prompt }];
+  shots.forEach((f, i) => {
+    parts.push({ text: `Image ${i + 1}: ${f.label || "during the set"}` });
+    parts.push({ inlineData: { mimeType: f.mimeType || "image/jpeg", data: f.base64 } });
+  });
+
   const text = await callGeminiParts(
-    [{ text: prompt }, { inlineData: { mimeType, data: base64 } }],
-    "You are Kirox, an expert strength coach watching gym exercise form from a live camera. Be direct, specific, lift-aware, and practical. No generic cheerleading.",
+    parts,
+    "You are Kirox, a strength coach watching a lifter's set. You talk like a real coach: short, honest, specific, and you push them to get better. You only call what you can see.",
     {
       responseMimeType: "application/json",
-      temperature: 0.3,
-      maxOutputTokens: 600,
-      timeoutMs: 20000,
+      temperature: 0.4,
+      maxOutputTokens: 700,
+      timeoutMs: 25000,
     }
   );
 
   const json = extractJson(text);
   const parsed = json || {};
-  const overallText = cleanText(parsed?.overall, "Form captured.");
-  const corrections = Array.isArray(parsed?.corrections)
-    ? parsed.corrections.map((x) => cleanText(x)).filter(Boolean).slice(0, 3)
-    : [];
-  // No athlete in view (setting up, walked off, camera blocked): not form feedback.
+  const seen = cleanText(parsed?.seen || parsed?.overall, "");
+  const fault = cleanText(parsed?.fault);
+  const corrections = fault
+    ? [fault]
+    : (Array.isArray(parsed?.corrections) ? parsed.corrections.map((x) => cleanText(x)).filter(Boolean).slice(0, 2) : []);
+  const spoken = cleanText(parsed?.say);
+  // Nobody doing a rep in view (setting up, walked off, camera blocked): not form feedback.
   // An empty, cut-off or blocked reply isn't a review either — don't present it as one.
   const unclear = !json
     || parsed?.athleteVisible === false
-    || (!corrections.length && UNCLEAR_FRAME_RE.test(overallText));
+    || (!corrections.length && !spoken && UNCLEAR_FRAME_RE.test(seen));
 
   return {
     unclear,
-    overall: overallText,
+    fromFrames: midSet ? shots.length : 0,
+    overall: seen || spoken || "Form checked.",
+    spoken: unclear ? "" : spoken,
     score: Math.min(10, Math.max(1, Number(parsed?.score) || 7)),
     positives: Array.isArray(parsed?.positives)
       ? parsed.positives.map((x) => cleanText(x)).filter(Boolean).slice(0, 2)
       : [],
     corrections: unclear ? [] : corrections,
     nextSetCue: unclear ? "" : cleanText(parsed?.nextSetCue),
-    tempoNote: cleanText(parsed?.tempoNote),
-    safetyFlag: !!parsed?.safetyFlag,
-    repCount: Number.isInteger(parsed?.repCount) ? parsed.repCount : null,
-    estimatedWeight: Number.isFinite(Number(parsed?.estimatedWeight)) ? Number(parsed.estimatedWeight) : null,
+    tempoNote: "",
+    safetyFlag: !unclear && !!parsed?.safetyFlag,
+    repCount: null,
+    estimatedWeight: Number.isFinite(Number(parsed?.estimatedWeight)) && parsed?.estimatedWeight != null ? Number(parsed.estimatedWeight) : null,
     weightConfidence: ["none", "low", "medium", "high"].includes(cleanText(parsed?.weightConfidence).toLowerCase())
       ? cleanText(parsed.weightConfidence).toLowerCase()
       : "none",

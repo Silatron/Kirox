@@ -147,7 +147,9 @@ export async function speakRestStarted(seconds, cue = "", lead = "", nextSet = "
 export async function speakFormCue(cue = "") {
   const settings = await loadCoachAudioSettings().catch(() => null);
   if (!cue || !shouldSpeakForEvent(settings, "form_cue")) return;
-  await speakCoach(`${truncate(cue, 100).replace(/[.!?]+$/, "")}.`, {
+  // The debrief is a sentence or two, so allow a little more than a single cue
+  await speakCoach(`${truncate(cue, 170).replace(/[.!?]+$/, "")}.`, {
+    maxLen: 180,
     rate: settings?.voiceRate ?? 0.9,
     pitch: settings?.voicePitch ?? 1.0,
     queue: true,
@@ -159,8 +161,10 @@ export async function speakRestReady(cue = "") {
   if (!shouldSpeakForEvent(settings, "rest_ready")) return;
 
   let text = "Ready.";
-  // The cue was already said during the rest; only Full coach repeats it here
-  if (cue && settings?.mode === "full_coach") {
+  // A short focus cue ("Knees out") is what a coach says as you walk back to the bar; a longer one
+  // was already said during the rest, so only Full coach repeats that
+  const short = String(cue || "").trim().length <= 40;
+  if (cue && (short || settings?.mode === "full_coach")) {
     const shortCue = truncate(cue, 90).replace(/[.!?]+$/, "");
     text += ` ${shortCue}.`;
   }

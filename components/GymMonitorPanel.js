@@ -8,6 +8,7 @@ import { getCamConfig, saveGymMonitorSettings, saveGymMonitorState } from "./gym
 import { reolinkLogin, reolinkSnap, reolinkLiveHtml } from "../lib/reolinkClient";
 import { identifyExerciseFromImage } from "./aiHelper";
 import PoseCameraView from "./liveCoach/PoseCameraView";
+import { needsSideOnCamera } from "../lib/formFrames";
 
 const AUDIO_MODES = ["muted", "listen_now", "rest_alerts", "safety_only", "full_coach"];
 const AUDIO_MODE_LABELS = {
@@ -355,6 +356,16 @@ export default function GymMonitorPanel({
                     {poseStatus.stage === "error"
                       ? `Body tracking off — using photo checks. ${poseStatus.message || ""}`
                       : poseStatus.message || "Loading body tracking…"}
+                  </Text>
+                </View>
+              )}
+
+              {/* Hinges only count side-on: from the front the hip angle barely changes */}
+              {open && !isIpCam && monitorPhase !== "exercising" && needsSideOnCamera(currentExerciseName)
+                && (!usePoseCamera || !poseStatus || poseStatus.stage === "ready" || poseStatus.stage === "camera_ready") && (
+                <View style={{ position: "absolute", bottom: 8, left: 8, right: 8, backgroundColor: "rgba(0,0,0,0.75)", borderRadius: 10, paddingVertical: 6, paddingHorizontal: 10 }}>
+                  <Text style={{ color: AMBER, fontSize: 12, fontWeight: "800" }} numberOfLines={2}>
+                    Film this one side-on: phone about hip height, 2 to 3 m away, whole body in view.
                   </Text>
                 </View>
               )}
