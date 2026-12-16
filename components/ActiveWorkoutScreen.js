@@ -2120,15 +2120,22 @@ export default function ActiveWorkoutScreen({ onExit }) {
     patchActive((prev) => (prev?.readinessAdjust ? { ...prev, readinessAdjust: { ...prev.readinessAdjust, dismissed: true } } : prev));
   };
 
+  // Work out the new state now (not inside a queued setActive updater, which React may run later),
+  // so callers can read what changed — e.g. whether a set was ticked on — straight after this returns
   const patchActive = async (updater) => {
+    const base = activeRef.current;
+    if (!base) return;
+    const next = updater(base);
+    activeRef.current = next;
+    if (!finishingRef.current) {
+      saveActiveWorkout(next).catch((e) => console.log("saveActiveWorkout failed", e));
+    }
     setActive((prev) => {
       if (!prev) return prev;
-      const next = updater(prev);
-      activeRef.current = next;
-      if (!finishingRef.current) {
-        saveActiveWorkout(next).catch((e) => console.log("saveActiveWorkout failed", e));
-      }
-      return next;
+      if (prev === base) return next;
+      const merged = updater(prev);
+      activeRef.current = merged;
+      return merged;
     });
   };
 
