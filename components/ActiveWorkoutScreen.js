@@ -47,6 +47,8 @@ import {
   getMovementPhaseLabel,
   getPoseSetSummary,
   getRepCount,
+  dropFirstPoseRep,
+  dropPutDownPoseRep,
   isPoseLive,
   processObservation,
   processPoseLandmarks,
@@ -3940,6 +3942,8 @@ export default function ActiveWorkoutScreen({ onExit }) {
     monitorPhaseRef.current = "resting";
     setMonitorPhase("resting");
     const counter = repCounterRef.current;
+    // Putting the weight down to the floor isn't a rep
+    dropPutDownPoseRep(counter);
     const engineReps = getRepCount(counter);
     const summary = getPoseSetSummary(counter);
     const ex = currentExerciseRef.current;
@@ -4000,6 +4004,18 @@ export default function ActiveWorkoutScreen({ onExit }) {
       resetRepCounter(counter, ex.name || "");
       configureForExercise(counter, ex.name || "");
       return;
+    }
+
+    // A second "rep" that looks nothing like the held first one (different range, different turnaround)
+    // means the first was setup or a fidget: drop it and hold this one instead
+    const held = pendingFirstRepRef.current;
+    if (!inSet && r.repCounted && held && r.rep) {
+      const romRatio = Math.min(held.rom, r.rep.rom) / Math.max(held.rom, r.rep.rom, 1);
+      if (romRatio < 0.65 || Math.abs((held.turnAngle ?? 0) - (r.rep.turnAngle ?? 0)) > 20) {
+        dropFirstPoseRep(counter);
+        pendingFirstRepRef.current = r.rep;
+        return;
+      }
     }
 
     // Set start: second counted rep

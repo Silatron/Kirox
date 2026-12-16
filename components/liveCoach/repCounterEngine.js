@@ -556,6 +556,36 @@ export function isPoseLive(counter, nowMs = Date.now()) {
   return !!counter?.lastPoseAt && nowMs - counter.lastPoseAt < POSE_FRESH_MS;
 }
 
+/**
+ * Take back the earliest pose rep (e.g. a held first "rep" that turned out to be a fidget).
+ * Returns the new count.
+ */
+export function dropFirstPoseRep(counter) {
+  const pose = counter?.pose;
+  if (!pose?.reps?.length) return counter?.repCount || 0;
+  pose.reps.shift();
+  pose.repCount = Math.max(0, (pose.repCount || 0) - 1);
+  counter.repCount = Math.max(0, (Number(counter.repCount) || 0) - 1);
+  return counter.repCount;
+}
+
+/**
+ * At the end of a set: take back a last pose rep that was much bigger than the rest — putting the
+ * bar or dumbbells down to the floor, not a rep. Returns the new count.
+ */
+export function dropPutDownPoseRep(counter) {
+  const pose = counter?.pose;
+  const reps = pose?.reps || [];
+  if (reps.length < 3) return counter?.repCount || 0;
+  const others = reps.slice(0, -1).map((r) => r.rom).sort((a, b) => a - b);
+  const median = others[Math.floor(others.length / 2)];
+  if (!(median > 0) || reps[reps.length - 1].rom <= median * 1.3) return counter.repCount;
+  reps.pop();
+  pose.repCount = Math.max(0, (pose.repCount || 0) - 1);
+  counter.repCount = Math.max(0, (Number(counter.repCount) || 0) - 1);
+  return counter.repCount;
+}
+
 /** Range-of-motion / tempo summary for the current set (pose only). */
 export function getPoseSetSummary(counter) {
   return counter?.pose ? summarisePoseSet(counter.pose) : null;
