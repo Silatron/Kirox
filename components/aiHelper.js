@@ -1365,7 +1365,8 @@ Confidence rules:
       safetyFlag: !!parsed.safetyFlag,
     };
   } catch {
-    return { phase: "unknown", movementPhase: "unknown" };
+    // failed: no answer at all (offline, signed out, limit reached), so callers can back off
+    return { phase: "unknown", movementPhase: "unknown", failed: true };
   }
 }
 
@@ -1469,13 +1470,16 @@ Rules:
     }
   );
 
-  const parsed = extractJson(text) || {};
+  const json = extractJson(text);
+  const parsed = json || {};
   const overallText = cleanText(parsed?.overall, "Form captured.");
   const corrections = Array.isArray(parsed?.corrections)
     ? parsed.corrections.map((x) => cleanText(x)).filter(Boolean).slice(0, 3)
     : [];
-  // No athlete in view (setting up, walked off, camera blocked): not form feedback
-  const unclear = parsed?.athleteVisible === false
+  // No athlete in view (setting up, walked off, camera blocked): not form feedback.
+  // An empty, cut-off or blocked reply isn't a review either — don't present it as one.
+  const unclear = !json
+    || parsed?.athleteVisible === false
     || (!corrections.length && UNCLEAR_FRAME_RE.test(overallText));
 
   return {

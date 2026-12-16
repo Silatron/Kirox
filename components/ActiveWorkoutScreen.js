@@ -1959,6 +1959,8 @@ export default function ActiveWorkoutScreen({ onExit }) {
   const coachTimeoutsRef = useRef([]);
   const markSetBusyRef = useRef(new Set());
   const loadRaisedRef = useRef(new Set());
+  const dismissRestModalRef = useRef(null);
+  const watchFailuresRef = useRef(0);
   const watchBusyRef = useRef(false);
   const monitorPhaseRef = useRef("idle");
   const consecutiveRestCountRef = useRef(0);
@@ -2849,8 +2851,9 @@ export default function ActiveWorkoutScreen({ onExit }) {
         speakRestStarted(rest, _gmCue || "", lead, nextSetLine).catch(() => {});
       }
 
-      // Gym Monitor: auto-capture form snapshot when set is logged
-      if (gymMonitorSettings?.enabled && cameraReady) {
+      // Gym Monitor: auto-capture form snapshot when set is logged (captureAndAnalyze checks the
+      // right camera itself — cameraReady is the phone camera only, so Reolink sets were skipped)
+      if (gymMonitorSettings?.enabled) {
         coachTimeoutsRef.current.push(setTimeout(() => {
           if (finishingRef.current) return;
           captureAndAnalyze(exercise, sets, nextDoneMap, {
@@ -3659,6 +3662,8 @@ export default function ActiveWorkoutScreen({ onExit }) {
 
   // ── Auto rest timer (camera-triggered) ─────────────────────────────────────
   const startAutoRest = (seconds) => {
+    // The rest sheet is already counting this rest — a second timer would say "rest over" twice
+    if (restEndsAtRef.current && restEndsAtRef.current > Date.now()) return;
     clearInterval(autoRestIntervalRef.current);
     autoRestRemainingRef.current = seconds;
     setAutoRestActive(true);
@@ -3678,6 +3683,12 @@ export default function ActiveWorkoutScreen({ onExit }) {
     clearInterval(autoRestIntervalRef.current);
     setAutoRestActive(false);
     setAutoRestRemaining(0);
+  };
+
+  // The next set has started: close the rest sheet so it doesn't cover the screen or say "Ready" mid-set
+  const closeRestForNewSet = () => {
+    stopAutoRest();
+    if (restEndsAtRef.current) dismissRestModalRef.current?.();
   };
 
   // ── Camera watch loop — set start/end + mid-set rep engine ─────────────────
@@ -3713,13 +3724,22 @@ export default function ActiveWorkoutScreen({ onExit }) {
         });
         // Loop was stopped or restarted (or the workout finished) while we waited on the AI
         if (gen !== watchGenRef.current || finishingRef.current) return;
+        if (activity.failed) throw new Error("No answer from the camera coach");
         const phase = activity.phase;
 
         const prev = monitorPhaseRef.current;
 
+        // Answered: back to the normal pace if failures had slowed the loop down
+        if (watchFailuresRef.current >= 3) {
+          watchFailuresRef.current = 0;
+          startWatchLoop();
+          return;
+        }
+        watchFailuresRef.current = 0;
+
         // Nobody in view for a while: check every 15 s instead of every 6 s (each check is an AI call)
+        if (phase === "absent") absentCountRef.current += 1;
         if (phase === "absent" && prev !== "exercising") {
-          absentCountRef.current += 1;
           if (absentCountRef.current >= 3 && watchIntervalMsRef.current !== 15000) {
             watchIntervalMsRef.current = 15000;
             startWatchLoop(15000);
@@ -3763,7 +3783,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
           if (prev !== "exercising") {
             monitorPhaseRef.current = "exercising";
             setMonitorPhase("exercising");
-            stopAutoRest();
+            closeRestForNewSet();
             // Arm rep counter for this lift
             const name = watchEx?.name || "";
             resetRepCounter(repCounterRef.current, name);
@@ -3777,8 +3797,10 @@ export default function ActiveWorkoutScreen({ onExit }) {
               return;
             }
           }
-        } else if (phase === "resting") {
-          consecutiveRestCountRef.current += 1;
+        } else if (phase === "resting" || (phase === "absent" && prev === "exercising" && absentCountRef.current >= 3)) {
+          // Walked off mid-set (3 frames with nobody in view) ends the set too, instead of
+          // staying "exercising" and checking every 2.8 s until someone is seen resting
+          consecutiveRestCountRef.current = phase === "absent" ? 2 : consecutiveRestCountRef.current + 1;
           // Require 2 consecutive resting frames to avoid false positives
           if (consecutiveRestCountRef.current >= 2 && prev === "exercising") {
             monitorPhaseRef.current = "resting";
@@ -3851,7 +3873,15 @@ export default function ActiveWorkoutScreen({ onExit }) {
           // Person left frame — pause monitoring quietly
         }
       } catch {
-        // silent
+        // No answer (offline, signed out, AI limit reached): after 3 in a row, slow right down and say so
+        // once, instead of calling every few seconds for the rest of the session
+        watchFailuresRef.current += 1;
+        if (watchFailuresRef.current === 3 && gen === watchGenRef.current && !finishingRef.current) {
+          speakInSetCue("I can't reach the camera coach right now. Log your sets by hand.", "cue").catch(() => {});
+          watchBusyRef.current = false;
+          startWatchLoop(45000);
+          return;
+        }
       } finally {
         watchBusyRef.current = false;
       }
@@ -4045,7 +4075,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
       monitorPhaseRef.current = "exercising";
       setMonitorPhase("exercising");
       consecutiveRestCountRef.current = 0;
-      stopAutoRest();
+      closeRestForNewSet();
       setPoseSetSummary(null);
       identifyLoadForSet(ex);
       const currSets = activeRef.current ? getDisplaySets(activeRef.current, ex) : [];
@@ -4147,7 +4177,10 @@ export default function ActiveWorkoutScreen({ onExit }) {
         if (s) setGymMonitorState((prev) => ({ ...(prev || {}), ..._state }));
       }).catch(() => {});
 
-      if (_cue && gymMonitorSettings?.enabled && !finishingRef.current) {
+      // A slow reply can land after the next set has started or the lifter moved on: don't talk over it
+      const stillResting = monitorPhaseRef.current !== "exercising"
+        && (!currentExerciseRef.current || currentExerciseRef.current.id === exercise.id);
+      if (_cue && gymMonitorSettings?.enabled && !finishingRef.current && stillResting) {
         speakFormCue(_cue).catch(() => {});
       }
     } catch (e) {
@@ -4351,6 +4384,8 @@ export default function ActiveWorkoutScreen({ onExit }) {
       }).catch(() => {});
     }
   };
+
+  dismissRestModalRef.current = dismissRestModal;
 
   const handleRestAsk = async () => {
     const text = restAskText.trim();
