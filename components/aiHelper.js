@@ -1367,6 +1367,8 @@ Confidence rules:
   }
 }
 
+const UNCLEAR_FRAME_RE = /\b(can'?t|cannot|can not|unable to|couldn'?t) (see|tell|make out|judge)\b|\bno (one|person|athlete|body)\b|\bnot (clearly )?visible\b|\bout of (frame|view)\b|\btoo (dark|blurry)\b/i;
+
 export async function analyzeFormFromImage({
   base64,
   mimeType = "image/jpeg",
@@ -1433,11 +1435,13 @@ Return STRICT JSON only.
   "repCount": null,
   "estimatedWeight": null,
   "weightConfidence": "none|low|medium|high",
-  "weightEvidence": "brief reason, e.g. visible dumbbell number, plate stack, or not visible"
+  "weightEvidence": "brief reason, e.g. visible dumbbell number, plate stack, or not visible",
+  "athleteVisible": true
 }
 
 Rules:
 - Only valid JSON, no markdown
+- athleteVisible: false when no person is clearly in the frame, or the image is too dark/blurry/blocked to judge form. When false, corrections must be [] and nextSetCue must be ""
 - score 1–10 (10 = perfect)
 - positives: 1–2 things done well (specific to this lift), or empty if unclear
 - corrections: 1–3 specific actionable fixes using the common faults / form cues for this exercise (empty if excellent or unclear)
@@ -1464,17 +1468,23 @@ Rules:
   );
 
   const parsed = extractJson(text) || {};
+  const overallText = cleanText(parsed?.overall, "Form captured.");
+  const corrections = Array.isArray(parsed?.corrections)
+    ? parsed.corrections.map((x) => cleanText(x)).filter(Boolean).slice(0, 3)
+    : [];
+  // No athlete in view (setting up, walked off, camera blocked): not form feedback
+  const unclear = parsed?.athleteVisible === false
+    || (!corrections.length && UNCLEAR_FRAME_RE.test(overallText));
 
   return {
-    overall: cleanText(parsed?.overall, "Form captured."),
+    unclear,
+    overall: overallText,
     score: Math.min(10, Math.max(1, Number(parsed?.score) || 7)),
     positives: Array.isArray(parsed?.positives)
       ? parsed.positives.map((x) => cleanText(x)).filter(Boolean).slice(0, 2)
       : [],
-    corrections: Array.isArray(parsed?.corrections)
-      ? parsed.corrections.map((x) => cleanText(x)).filter(Boolean).slice(0, 3)
-      : [],
-    nextSetCue: cleanText(parsed?.nextSetCue),
+    corrections: unclear ? [] : corrections,
+    nextSetCue: unclear ? "" : cleanText(parsed?.nextSetCue),
     tempoNote: cleanText(parsed?.tempoNote),
     safetyFlag: !!parsed?.safetyFlag,
     repCount: Number.isInteger(parsed?.repCount) ? parsed.repCount : null,

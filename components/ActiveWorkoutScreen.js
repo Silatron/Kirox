@@ -100,6 +100,10 @@ async function fetchIpCameraSnapshot(url) {
 }
 
 
+// Camera presence cue: body must be tracked this long before "ready", and gone this long to re-arm
+const PRESENCE_LOCK_MS = 800;
+const PRESENCE_REARM_MS = 4000;
+
 function uid(prefix = "id") {
   return `${prefix}_${Math.random().toString(36).slice(2, 9)}_${Date.now()}`;
 }
@@ -1913,6 +1917,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
   const onPoseFrameRef = useRef((frame) => poseHandlerRef.current?.(frame));
   const liveSetCoachRef = useRef(null);   // in-set voice coaching state for the current set
   const liveSetResultRef = useRef(null);  // { exerciseId, rpe, summary, at } from the set that just ended
+  const presenceRef = useRef({ seenSince: 0, goneSince: 0, announced: false });
   const cameraRef = useRef(null);
   const watchIntervalRef = useRef(null);
   const watchBusyRef = useRef(false);
@@ -3723,6 +3728,25 @@ export default function ActiveWorkoutScreen({ onExit }) {
   };
 
   // ── On-device body tracking (PoseCameraView) ────────────────────────────────
+  // One short "ready" cue when the camera first locks on to you, instead of
+  // nagging while you set up. Re-arms after you've been out of view a few seconds.
+  const announcePresence = (visible, t) => {
+    const p = presenceRef.current;
+    if (visible) {
+      p.goneSince = 0;
+      if (!p.seenSince) p.seenSince = t;
+      if (!p.announced && t - p.seenSince >= PRESENCE_LOCK_MS && monitorPhaseRef.current !== "exercising") {
+        p.announced = true;
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+        speakInSetCue("Got you. Start when you're ready.", "cue").catch(() => {});
+      }
+    } else {
+      p.seenSince = 0;
+      if (!p.goneSince) p.goneSince = t;
+      if (p.announced && t - p.goneSince >= PRESENCE_REARM_MS) p.announced = false;
+    }
+  };
+
   const finishPoseSet = () => {
     monitorPhaseRef.current = "resting";
     setMonitorPhase("resting");
@@ -3765,6 +3789,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
   poseHandlerRef.current = ({ landmarks, t, aspect }) => {
     const ex = currentExerciseRef.current;
     if (!ex) return;
+    announcePresence(Array.isArray(landmarks) && landmarks.length > 0, t);
     const counter = repCounterRef.current;
     if (cleanText(counter.exerciseName).toLowerCase() !== cleanText(ex.name).toLowerCase()) {
       resetRepCounter(counter, ex.name || "");
@@ -3850,6 +3875,9 @@ export default function ActiveWorkoutScreen({ onExit }) {
           completedReps,
         },
       });
+
+      // Nobody clearly in view (setting up, walked off, camera blocked): say nothing, record nothing
+      if (feedback.unclear) return;
 
       const nextFaults = recordFeedbackFaults(exercise, feedback);
       const policyAfter = getPolicyForExercise(exercise, nextFaults);
