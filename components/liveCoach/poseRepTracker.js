@@ -40,7 +40,10 @@ const SETTLE_SPREAD_DEG = 10;
 const RETURN_FRACTION = 0.3;      // back within 30% of the ROM = returned to start
 const LEAVE_FRACTION = 0.45;      // moved 45% of min ROM = left the start
 const AWAY_TIMEOUT_MS = 12000;    // stuck away this long = re-learn the start
-const ABSENT_AFTER_MS = 2000;
+// Gone this long = walked off. Judged from the torso as well as the tracked joint, so plates
+// hiding a knee at the floor or ankles cut off by the frame don't end the set mid-set.
+const ABSENT_AFTER_MS = 3500;
+const TORSO_POINTS = [11, 12, 23, 24]; // shoulders and hips
 const PARTIAL_ROM_RATIO = 0.7;
 
 function clean(value = "") {
@@ -73,6 +76,15 @@ function point(landmarks, idx) {
   const v = Array.isArray(p) ? p[3] : (p.visibility ?? p.v);
   if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
   return { x, y, v: Number.isFinite(v) ? v : 1 };
+}
+
+function torsoVisible(landmarks) {
+  let seen = 0;
+  for (const idx of TORSO_POINTS) {
+    const p = point(landmarks, idx);
+    if (p && p.v >= MIN_VISIBILITY) seen += 1;
+  }
+  return seen >= 2;
 }
 
 function angleAt(a, b, c, aspect = 1) {
@@ -126,6 +138,7 @@ function createCycle(joint) {
     leftStartAt: 0,
     lastAtStartAt: 0,
     prevEma: null,
+    returnLow: null,
   };
 }
 
@@ -161,11 +174,17 @@ function updateCycle(c, value, t) {
     // Just counted a rep on the way back — wait to reach the start again,
     // or catch a touch-and-go rep that turns around short of full lockout.
     const d = v - c.baseline;
+    // Furthest back toward the start so far on this return
+    if (c.returnLow == null || c.dir * (v - c.returnLow) < 0) c.returnLow = v;
     if (Math.abs(d) <= c.minRom * 0.25 || -c.dir * d > 0) {
       c.state = "start";
       c.lastAtStartAt = t;
+      c.returnLow = null;
       if (-c.dir * d > 0) c.baseline = v;
-    } else if (c.prevEma != null && c.dir * (v - c.prevEma) > 1.5) {
+    } else if (c.dir * (v - c.returnLow) >= Math.max(4, c.minRom * 0.2)) {
+      // A real touch-and-go turnaround, not one jittery frame on a slow way up
+      // (that used to count a second rep near lockout on deep squats and full curls)
+      c.returnLow = null;
       c.state = "away";
       c.extreme = v;
       c.extremeAt = t;
@@ -217,6 +236,7 @@ function updateCycle(c, value, t) {
       at: t,
     };
     c.state = "returning";
+    c.returnLow = v;
     c.lastAtStartAt = t;
     return rep;
   }
@@ -256,7 +276,9 @@ export function createPoseRepTracker(exerciseName = "", group = "", options = {}
     repCount: 0,
     reps: [],
     minRepMs: Number(options.minRepMs) > 0 ? Number(options.minRepMs) : 700,
-    restAfterMs: Number(options.restAfterMs) > 0 ? Number(options.restAfterMs) : 7000,
+    // Squats and deadlifts often reset for a few seconds between heavy reps — don't call that the end of the set
+    restAfterMs: Number(options.restAfterMs) > 0 ? Number(options.restAfterMs)
+      : (lockedJoint === "knee" || lockedJoint === "hip" ? 9000 : 7000),
     lastRepAt: 0,
     lastSeenAt: 0,
     lastAngle: null,
@@ -317,10 +339,8 @@ export function updatePoseRepTracker(tracker, landmarks, meta = {}) {
     }
   }
 
-  if (sawJoint) {
-    tracker.lastSeenAt = t;
-    result.tracking = true;
-  }
+  if (sawJoint || torsoVisible(landmarks)) tracker.lastSeenAt = t;
+  if (sawJoint) result.tracking = true;
   result.repCount = tracker.repCount;
   result.joint = tracker.joint;
   const mainCycle = tracker.cycles[tracker.joint || Object.keys(tracker.cycles)[0]];
