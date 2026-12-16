@@ -31,15 +31,39 @@ export function shouldSpeakForEvent(settings, eventType) {
   return false;
 }
 
+// A safety cue ("rack it") or the rest read-out isn't cut off by the next count or cue for this long
+let protectedUntil = 0;
+
+/** Stop anything the coach is saying (workout finished / screen closed). */
+export function stopCoachSpeech() {
+  protectedUntil = 0;
+  try { Speech.stop(); } catch {}
+}
+
+/**
+ * options.queue: wait for the current line to finish instead of cutting it off.
+ * options.protectMs: don't let a later count/cue cut this line off for this long.
+ * options.priority: "safety" lines always cut in.
+ */
 export async function speakCoach(text, options = {}) {
-  const s = truncate(text);
+  const s = truncate(text, options.maxLen ?? 120);
   if (!s) return;
 
   const settings = await loadCoachAudioSettings().catch(() => null);
   const rate = options.rate ?? (settings?.voiceRate ?? 0.9);
   const pitch = options.pitch ?? (settings?.voicePitch ?? 1.0);
+  const now = Date.now();
+  const isProtected = now < protectedUntil;
 
-  try { Speech.stop(); } catch {}
+  if (isProtected && options.priority !== "safety" && !options.queue) {
+    // Something more important is still being said: drop a rep count, queue anything else
+    if (options.priority === "count") return;
+    options = { ...options, queue: true };
+  }
+  if (!options.queue) {
+    try { Speech.stop(); } catch {}
+  }
+  if (options.protectMs) protectedUntil = Math.max(protectedUntil, now + options.protectMs);
 
   try {
     Speech.speak(s, { language: "en", rate, pitch });
@@ -58,7 +82,11 @@ export async function speakInSetCue(text, priority = "cue") {
     ? true
     : mode === "full_coach" || mode === "listen_now";
   if (!allowed) return;
-  await speakCoach(text, { rate: Math.max(0.95, settings?.voiceRate ?? 0.9) });
+  await speakCoach(text, {
+    rate: Math.max(0.95, settings?.voiceRate ?? 0.9),
+    priority,
+    protectMs: priority === "safety" ? 3500 : 0,
+  });
 }
 
 export async function speakRestStarted(seconds, cue = "", lead = "", nextSet = "") {
@@ -76,9 +104,26 @@ export async function speakRestStarted(seconds, cue = "", lead = "", nextSet = "
     text += ` Next cue: ${shortCue}.`;
   }
 
+  // The full read-out (set summary, rest, next weight) — don't cut it short, and let it finish
   await speakCoach(text, {
     rate: settings?.voiceRate ?? 0.9,
     pitch: settings?.voicePitch ?? 1.0,
+    maxLen: 260,
+    protectMs: 6000,
+  });
+}
+
+/**
+ * Form feedback from the camera, spoken during the rest. Queued after the rest read-out
+ * rather than cutting it off, and without "Ready." (which sounds like the rest is over).
+ */
+export async function speakFormCue(cue = "") {
+  const settings = await loadCoachAudioSettings().catch(() => null);
+  if (!cue || !shouldSpeakForEvent(settings, "rest_ready")) return;
+  await speakCoach(`${truncate(cue, 100)}.`, {
+    rate: settings?.voiceRate ?? 0.9,
+    pitch: settings?.voicePitch ?? 1.0,
+    queue: true,
   });
 }
 
@@ -115,5 +160,6 @@ export async function speakListenNow(summary = {}) {
   await speakCoach(text, {
     rate: settings?.voiceRate ?? 0.9,
     pitch: settings?.voicePitch ?? 1.0,
+    queue: !!summary.queue,
   });
 }
