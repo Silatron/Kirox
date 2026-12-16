@@ -2841,12 +2841,12 @@ export default function ActiveWorkoutScreen({ onExit }) {
       const _restKey = `${exercise.id}_${setIndex}`;
       if (lastSpokenRestKeyRef.current !== _restKey && gymMonitorSettings?.enabled) {
         lastSpokenRestKeyRef.current = _restKey;
-        const speakLine = liveLine
-          ? `${liveLine} logged. ${_gmCue || ""}`.trim()
-          : _gmCue;
         const live = liveSetResultRef.current;
-        const lead = live?.summary && live.exerciseId === exercise.id && Date.now() - live.at < 120000 ? live.summary : "";
-        speakRestStarted(rest, speakLine, lead, nextSetLine).catch(() => {});
+        const lead = live?.summary && live.exerciseId === exercise.id && Date.now() - live.at < 120000
+          ? live.summary
+          : (repsBit ? `${repsBit}${weightBit ? ` at ${engineApply.weight} kilos` : ""} logged.` : "");
+        // The cue slot is for the next set's cue, not the "N reps logged" line
+        speakRestStarted(rest, _gmCue || "", lead, nextSetLine).catch(() => {});
       }
 
       // Gym Monitor: auto-capture form snapshot when set is logged
@@ -3816,7 +3816,14 @@ export default function ActiveWorkoutScreen({ onExit }) {
               ? `${watchEx?.name || "Set"} · ${engineReps} reps (live count)`
               : "";
             startAutoRest(restSec);
-            speakRestStarted(restSec, setText).catch(() => {});
+            // Nothing was ticked here (no reps counted, or no open set left), so don't say "Set logged"
+            speakRestStarted(
+              restSec,
+              "",
+              engineReps > 0 ? `${engineReps} reps counted, but there's no open set to log them on.` : "",
+              "",
+              { logged: false }
+            ).catch(() => {});
             saveGymMonitorState({
               status: "resting",
               liveReps: engineReps,
@@ -3981,7 +3988,14 @@ export default function ActiveWorkoutScreen({ onExit }) {
     const exSetsForRest = curr && ex ? getDisplaySets(curr, ex) : [];
     const restSec = Math.max(30, Number(exSetsForRest[0]?.rest) || 90);
     startAutoRest(restSec);
-    speakRestStarted(restSec, engineReps > 0 ? `${ex?.name || "Set"} · ${engineReps} reps` : "", liveResult?.summary || "").catch(() => {});
+    // Reaching here means no set was ticked
+    speakRestStarted(
+      restSec,
+      "",
+      engineReps > 0 ? `${engineReps} reps counted, but there's no open set to log them on.` : "",
+      "",
+      { logged: false }
+    ).catch(() => {});
     resetRepCounter(counter, ex?.name || "");
     configureForExercise(counter, ex?.name || "");
   };

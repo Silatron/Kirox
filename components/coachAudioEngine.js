@@ -3,30 +3,45 @@ import { loadCoachAudioSettings } from "./coachAudioStore";
 
 export { loadCoachAudioSettings };
 
+/**
+ * Shorten for speech without cutting a word in half: end at the last full sentence if one fits,
+ * otherwise at the last whole word. Symbols that read badly aloud ("×", "·", "(2x)") are dropped.
+ */
 function truncate(text, maxLen = 120) {
-  const s = String(text || "").trim();
-  return s.length > maxLen ? s.slice(0, maxLen) : s;
+  const s = String(text || "")
+    .replace(/\s*\(\d+x\)/gi, "")
+    .replace(/[×·•|]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (s.length <= maxLen) return s;
+  const cut = s.slice(0, maxLen);
+  const sentenceEnd = Math.max(cut.lastIndexOf(". "), cut.lastIndexOf("! "), cut.lastIndexOf("? "));
+  if (sentenceEnd >= maxLen * 0.5) return cut.slice(0, sentenceEnd + 1);
+  const space = cut.lastIndexOf(" ");
+  return (space > 0 ? cut.slice(0, space) : cut).replace(/[\s,;:\-—]+$/, "");
 }
 
+/**
+ * What each mode says:
+ * - muted: nothing
+ * - safety_only: safety cues only ("rack it")
+ * - rest_alerts: rest start / rest over, plus safety
+ * - listen_now ("Cues only"): in-set and form cues, rest alerts (unless turned off), plus safety
+ * - full_coach: all of that plus rep counts
+ */
 export function shouldSpeakForEvent(settings, eventType) {
-  if (!settings) return false;
+  if (!settings || settings.enabled === false) return false;
   const mode = settings.mode || "listen_now";
   if (mode === "muted") return false;
+  if (eventType === "safety") return settings.safetyAlerts !== false;
+  if (mode === "safety_only") return false;
 
-  if (eventType === "rest_start") {
-    return !!(settings.restAlerts || mode === "rest_alerts" || mode === "full_coach");
+  if (eventType === "rest_start" || eventType === "rest_ready") {
+    if (mode === "rest_alerts" || mode === "full_coach") return true;
+    return mode === "listen_now" && settings.restAlerts !== false;
   }
-  if (eventType === "rest_ready") {
-    return !!(settings.restAlerts || mode === "rest_alerts" || mode === "full_coach");
-  }
-  if (eventType === "listen_now") {
-    return mode !== "muted";
-  }
-  if (eventType === "form_cue") {
-    return mode === "full_coach";
-  }
-  if (eventType === "safety") {
-    return !!settings.safetyAlerts;
+  if (eventType === "listen_now" || eventType === "form_cue") {
+    return mode === "listen_now" || mode === "full_coach";
   }
   return false;
 }
@@ -76,11 +91,10 @@ export async function speakCoach(text, options = {}) {
  */
 export async function speakInSetCue(text, priority = "cue") {
   const settings = await loadCoachAudioSettings().catch(() => null);
-  const mode = settings?.mode || "listen_now";
-  if (!text || mode === "muted" || settings?.enabled === false) return;
+  if (!text) return;
   const allowed = priority === "safety"
-    ? true
-    : mode === "full_coach" || mode === "listen_now";
+    ? shouldSpeakForEvent(settings, "safety")
+    : shouldSpeakForEvent(settings, "listen_now");
   if (!allowed) return;
   await speakCoach(text, {
     rate: Math.max(0.95, settings?.voiceRate ?? 0.9),
@@ -89,19 +103,32 @@ export async function speakInSetCue(text, priority = "cue") {
   });
 }
 
-export async function speakRestStarted(seconds, cue = "", lead = "", nextSet = "") {
+/** "90 seconds", "2 minutes", "2 and a half minutes" */
+function restWords(sec) {
+  if (sec >= 120 && sec % 60 === 0) return `${sec / 60} minutes`;
+  if (sec >= 120 && sec % 60 === 30) return `${Math.floor(sec / 60)} and a half minutes`;
+  return `${sec} seconds`;
+}
+
+/**
+ * options.logged: false when no set was actually ticked (nothing to say "logged" about).
+ */
+export async function speakRestStarted(seconds, cue = "", lead = "", nextSet = "", options = {}) {
   const settings = await loadCoachAudioSettings().catch(() => null);
   if (!shouldSpeakForEvent(settings, "rest_start")) return;
 
   const sec = Number(seconds) || 0;
+  const logged = options.logged !== false;
   // lead = live set read-out ("Set done: 8 reps, about RPE 8…") when the camera tracked the set
-  let text = lead ? `${truncate(lead, 110)} Rest ${sec} seconds.` : `Set logged. Rest ${sec} seconds.`;
+  let text = lead
+    ? `${truncate(lead, 110)} Rest ${restWords(sec)}.`
+    : `${logged ? "Set logged. " : ""}Rest ${restWords(sec)}.`;
   // nextSet = adjusted load for the next set ("Next set 65 kilos.")
-  if (nextSet) text += ` ${truncate(nextSet, 60)}`;
+  if (nextSet) text += ` ${truncate(nextSet, 80)}`;
 
   if (cue && settings?.mode === "full_coach") {
-    const shortCue = truncate(cue, 60);
-    text += ` Next cue: ${shortCue}.`;
+    const shortCue = truncate(cue, 90).replace(/[.!?]+$/, "");
+    text += ` Next set: ${shortCue}.`;
   }
 
   // The full read-out (set summary, rest, next weight) — don't cut it short, and let it finish
@@ -119,8 +146,8 @@ export async function speakRestStarted(seconds, cue = "", lead = "", nextSet = "
  */
 export async function speakFormCue(cue = "") {
   const settings = await loadCoachAudioSettings().catch(() => null);
-  if (!cue || !shouldSpeakForEvent(settings, "rest_ready")) return;
-  await speakCoach(`${truncate(cue, 100)}.`, {
+  if (!cue || !shouldSpeakForEvent(settings, "form_cue")) return;
+  await speakCoach(`${truncate(cue, 100).replace(/[.!?]+$/, "")}.`, {
     rate: settings?.voiceRate ?? 0.9,
     pitch: settings?.voicePitch ?? 1.0,
     queue: true,
@@ -132,8 +159,9 @@ export async function speakRestReady(cue = "") {
   if (!shouldSpeakForEvent(settings, "rest_ready")) return;
 
   let text = "Ready.";
-  if (cue) {
-    const shortCue = truncate(cue, 60);
+  // The cue was already said during the rest; only Full coach repeats it here
+  if (cue && settings?.mode === "full_coach") {
+    const shortCue = truncate(cue, 90).replace(/[.!?]+$/, "");
     text += ` ${shortCue}.`;
   }
 
@@ -151,8 +179,8 @@ export async function speakListenNow(summary = {}) {
 
   if (summary.exerciseName) parts.push(String(summary.exerciseName).trim());
   if (summary.lastSetText) parts.push(`Last set ${summary.lastSetText}.`);
-  if (summary.restRemaining > 0) parts.push(`Rest ${summary.restRemaining} seconds left.`);
-  if (summary.cue) parts.push(`Cue: ${truncate(summary.cue, 60)}.`);
+  if (summary.restRemaining > 0) parts.push(`Rest ${restWords(summary.restRemaining)} left.`);
+  if (summary.cue) parts.push(`${truncate(summary.cue, 90).replace(/[.!?]+$/, "")}.`);
 
   const text = parts.join(" ").trim();
   if (!text) return;
