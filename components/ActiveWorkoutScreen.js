@@ -56,6 +56,7 @@ import {
   resetRepCounter,
 } from "./liveCoach/repCounterEngine";
 import { isUnilateralExercise, outOfShotPart, repsTravelled } from "./liveCoach/poseRepTracker";
+import { contradicts, movementFamily } from "../lib/movementSignature";
 import {
   findLastSessionWeight,
   findMemoryWeight,
@@ -2045,6 +2046,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
   const setFramesRef = useRef(null);       // { exerciseId, frames, reps, joint, at }
   const sideOnHintRef = useRef(new Set()); // exercises the "film side-on" hint was spoken for
   const outOfShotRef = useRef({ part: null, since: 0, said: new Set() }); // "your feet are out of shot", once per exercise
+  const mismatchSaidRef = useRef(new Set()); // "that doesn't look like bench press", once per exercise
   const setCoachHistoryRef = useRef({});     // per exercise: which in-set lines were said, across sets
   const [loadOffer, setLoadOffer] = useState(null); // { exerciseId, setIndex, deltaKg, nextWeight }
   const dismissRestModalRef = useRef(null);
@@ -3531,13 +3533,37 @@ export default function ActiveWorkoutScreen({ onExit }) {
     const curr = activeRef.current;
     if (!curr || firstIncompleteSetIndex(getDisplaySets(curr, match), curr.done?.[match.id] || {}) < 0) return;
     const setKey = `${monitorPhaseRef.current}:${restToken}`;
-    if (lastCameraSwitchRef.current === setKey) return;
+    if (lastCameraSwitchRef.current === setKey) return false;
     lastCameraSwitchRef.current = setKey;
     // Keep reps counted so far and credit them to the exercise actually being done
     if (repCounterRef.current) repCounterRef.current.exerciseName = match.name || "";
     currentExerciseRef.current = match;
     focusExercise(match.id);
     speakInSetCue(`Looks like ${match.name}. Switching to it.`, "cue").catch(() => {});
+    return true;
+  };
+
+  // The movement doesn't match the chosen exercise, so those reps aren't counted. When it clearly
+  // looks like one other exercise in today's plan, switch to it; otherwise say so, once per exercise
+  const handleMovementMismatch = (ex, mismatch) => {
+    if (!ex || !mismatch || sessionOverRef.current || !gymMonitorSettings?.enabled) return;
+    const said = mismatchSaidRef.current;
+    if (said.has(ex.id)) return;
+    said.add(ex.id);
+    const curr = activeRef.current;
+    const list = curr?.session?.exercises || [];
+    const open = list.filter((e) => e.id !== ex.id && curr && firstIncompleteSetIndex(getDisplaySets(curr, e), curr.done?.[e.id] || {}) >= 0);
+    // The same kind of lift first (squats: Back Squat), then a close relative (squats: Leg Press)
+    const exact = mismatch.key ? open.filter((e) => movementFamily(e.name || "") === mismatch.key) : [];
+    const close = mismatch.key ? open.filter((e) => { const fam = movementFamily(e.name || ""); return fam && !contradicts(fam, { key: mismatch.key }); }) : [];
+    const fits = exact.length ? exact : close;
+    if (fits.length === 1 && handleCameraExerciseSwitch(fits[0].name)) return;
+    speakInSetCue(
+      mismatch.looksLike
+        ? `That doesn't look like ${ex.name} to me. It looks more like ${mismatch.looksLike}, so I'm not counting it. Pick the exercise you're doing and I'll count it.`
+        : `That doesn't look like ${ex.name} to me, so I'm not counting it. If it is, turn side-on to the phone so I can see the movement.`,
+      "cue"
+    ).catch(() => {});
   };
 
   const confirmRemoveExercise = (exerciseId) => {
@@ -4577,6 +4603,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
     if (completingVisionSetRef.current) return;
 
     const r = processPoseLandmarks(counter, landmarks, { nowMs: t, aspect, group: ex.group || "" });
+    if (r.mismatch) handleMovementMismatch(ex, r.mismatch);
     const inSet = monitorPhaseRef.current === "exercising";
 
     // Form frames: the start position once, the first time the lifter is back there after rep 2

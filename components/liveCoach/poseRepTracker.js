@@ -13,6 +13,8 @@
  * Pure JS, no React / native imports.
  */
 
+import { checkRep, contradicts, frameRecord, looksLike, movementFamily, repFeatures } from "../../lib/movementSignature";
+
 const LM = {
   lShoulder: 11, rShoulder: 12,
   lElbow: 13, rElbow: 14,
@@ -50,6 +52,12 @@ const PARTIAL_ROM_RATIO = 0.7;
 // they're left out of the check)
 const WALK_DRIFT_TORSOS = 1.0;
 const BODY_TRACK_MS = 8000;
+// Pose frames kept to check each rep's movement against the exercise's signature
+const FRAME_KEEP_MS = 14000;
+// Wrong-movement reps this close together mean the lifter is doing a different lift
+const MISMATCH_WINDOW_MS = 25000;
+const MISMATCH_REPEAT_MS = 30000;
+const REP_WINDOW_OUT_MS = 2000;
 
 function clean(value = "") {
   return String(value ?? "").trim().toLowerCase();
@@ -436,6 +444,16 @@ export function createPoseRepTracker(exerciseName = "", group = "", options = {}
     bodyTrack: [],
     checkDrift: !travelsDuringRep(exerciseName),
     walkPastRejected: 0,
+    // Movement signature: reps that don't move like this exercise aren't counted, and the other
+    // joints are watched so a different lift (squats while bench is picked) is noticed
+    family: countable ? movementFamily(exerciseName) : null,
+    frames: [],
+    shadows: countable && lockedJoint && movementFamily(exerciseName)
+      ? Object.fromEntries(JOINT_NAMES.filter((j) => j !== lockedJoint).map((j) => [j, createCycle(j)]))
+      : {},
+    offPattern: [],
+    rejectedReps: 0,
+    lastMismatchAt: 0,
   };
 }
 
@@ -488,6 +506,70 @@ export function updatePoseRepTracker(tracker, landmarks, meta = {}) {
     return tracker.checkDrift && drift != null && drift > WALK_DRIFT_TORSOS;
   };
 
+  if (tracker.family) {
+    const rec = frameRecord(landmarks, aspect, t);
+    if (rec) {
+      tracker.frames.push(rec);
+      while (tracker.frames.length && t - tracker.frames[0].t > FRAME_KEEP_MS) tracker.frames.shift();
+    }
+  }
+  // A rep's way down can start long before the rep (the joint drifted during a pause or a fidget),
+  // so read from the last moment the joint was still near where the rep started
+  const repWindow = (rep) => {
+    const turnAt = rep.at - (rep.backMs || 0);
+    let from = turnAt - (rep.outMs || 0);
+    const key = rep.joint === "knee" || rep.joint === "elbow" || rep.joint === "hip" || rep.joint === "shoulder" ? rep.joint : null;
+    if (key && rep.rom > 0 && (rep.outMs || 0) > REP_WINDOW_OUT_MS) {
+      const nearStart = rep.startAngle - rep.rom * 0.25;
+      for (let i = tracker.frames.length - 1; i >= 0; i--) {
+        const f = tracker.frames[i];
+        if (f.t > turnAt) continue;
+        if (f.t < from) break;
+        const a = rep.side != null ? f[key][rep.side] : Math.max(...f[key].filter(Number.isFinite));
+        if (Number.isFinite(a) && a >= nearStart) { from = Math.max(from, f.t - 300); break; }
+      }
+    }
+    return repFeatures(tracker.frames, from, rep.at);
+  };
+  // A rep that doesn't move like this exercise isn't counted. A few in a short time that clearly look
+  // like another lift, or a steady run that clearly isn't this one, are reported once as a mismatch
+  const noteOffPattern = (seen, reason, rep = null, feats = null) => {
+    if (reason === "stepping" || seen?.key === "stepping") return;
+    // Only a real attempt counts towards speaking up: a clear look-alike, or a rep with the body or
+    // hands properly moving for most of a second. Tracking noise gets rejected without a word.
+    const real = seen?.key || (rep && feats && (rep.outMs || 0) + (rep.backMs || 0) >= 700
+      && (Math.max(feats.hipDown, feats.hipUp, feats.shDown, feats.shUp) >= 0.25 || (feats.handTravel ?? 0) >= 0.4));
+    if (!real) return;
+    tracker.offPattern = (tracker.offPattern || []).filter((o) => t - o.t < MISMATCH_WINDOW_MS);
+    tracker.offPattern.push({ t, key: seen?.key || null, label: seen?.label || null });
+    if (tracker.lastMismatchAt && t - tracker.lastMismatchAt < MISMATCH_REPEAT_MS) return;
+    // Reps of the chosen lift are still counting, so these are stray movements, not the wrong lift
+    if (tracker.lastRepAt && t - tracker.lastRepAt < 8000) return;
+    const counts = {};
+    for (const o of tracker.offPattern) if (o.key) counts[o.key] = (counts[o.key] || 0) + 1;
+    const top = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
+    const sure = tracker.offPattern.length >= 3 && top && top[1] >= 2 ? tracker.offPattern.find((o) => o.key === top[0]) : null;
+    // With no clear look-alike, only speak up for a steady run of reps (a set), so a drink or a
+    // stretch between sets never gets called out
+    const gaps = tracker.offPattern.slice(1).map((o, i) => o.t - tracker.offPattern[i].t).sort((a, b) => a - b);
+    const steady = tracker.offPattern.length >= 4 && gaps[Math.floor(gaps.length / 2)] <= 5000;
+    if (!sure && !steady) return;
+    tracker.lastMismatchAt = t;
+    result.mismatch = { reason: "movement", looksLike: sure?.label || null, key: sure?.key || null };
+  };
+  const offPattern = (rep) => {
+    if (!tracker.family) return false;
+    const feats = repWindow(rep);
+    const verdict = checkRep(tracker.family, feats, { exerciseName: tracker.exerciseName, rep });
+    if (verdict.ok) return false;
+    tracker.rejectedReps += 1;
+    if (Array.isArray(tracker.debug)) tracker.debug.push({ rep, verdict, feats });
+    result.rejected = verdict.reason;
+    const seen = looksLike(feats, rep);
+    noteOffPattern(contradicts(tracker.family, seen) ? seen : null, verdict.reason, rep, feats);
+    return true;
+  };
+
   const countRep = (rep, joint, angle) => {
     // One-sided and alternating lifts: compare like with like (every other rep is the same leg forward)
     const n = tracker.reps.length;
@@ -519,6 +601,7 @@ export function updatePoseRepTracker(tracker, landmarks, meta = {}) {
         result.walkPast = true;
         continue;
       }
+      if (rep && !result.repCounted && t - tracker.lastRepAt >= tracker.minRepMs && offPattern(rep)) continue;
       if (rep && !result.repCounted && t - tracker.lastRepAt >= tracker.minRepMs) {
         rep.side = read.side;
         countRep(rep, tracker.joint, read.angle);
@@ -544,6 +627,7 @@ export function updatePoseRepTracker(tracker, landmarks, meta = {}) {
           result.walkPast = true;
           continue;
         }
+        if (offPattern(rep)) continue;
         if (!tracker.joint) {
           // Auto mode: lock onto the first joint that completes a clean rep
           tracker.joint = joint;
@@ -552,6 +636,18 @@ export function updatePoseRepTracker(tracker, landmarks, meta = {}) {
         countRep(rep, joint, read.angle);
       }
     }
+  }
+
+  // The other joints: a full cycle there while this exercise's joint sat still is a different lift
+  for (const [joint, cycle] of Object.entries(tracker.shadows || {})) {
+    const read = jointAngle(landmarks, joint, aspect);
+    if (!read) continue;
+    const rep = updateCycle(cycle, read.angle, t);
+    if (!rep) continue;
+    const from = rep.at - (rep.outMs || 0) - (rep.backMs || 0);
+    if (tracker.lastRepAt >= from || result.repCounted) continue;
+    const seen = looksLike(repWindow(rep), rep);
+    if (contradicts(tracker.family, seen)) noteOffPattern(seen, "movement");
   }
 
   if (sawJoint || torsoVisible(landmarks)) tracker.lastSeenAt = t;

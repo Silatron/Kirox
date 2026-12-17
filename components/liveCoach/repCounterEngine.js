@@ -550,6 +550,8 @@ export function processPoseLandmarks(counter, landmarks = [], meta = {}) {
     rep: r.rep,
     joint: r.joint,
     angle: r.angle,
+    // A movement that doesn't match the chosen exercise: { looksLike, key } once in a while
+    mismatch: r.mismatch || null,
   };
 }
 
