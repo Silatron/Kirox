@@ -22,8 +22,24 @@ export const DEFAULT_GYM_MONITOR_SETTINGS = {
   visionProfile: "balanced",
   requireBeginCommand: false,
   showPanelInWorkout: true,
+  // Photos from Live Train go to the AI only after the lifter says yes on the consent screen:
+  // "" = not asked yet, "yes", "no" (reps are still counted on the phone)
+  photoConsent: "",
+  photoConsentAt: "",
   updatedAt: "",
 };
+
+const VALID_PHOTO_CONSENT = new Set(["", "yes", "no"]);
+
+/** True only once the lifter has agreed to Live Train photos going to the AI. */
+export function photosToAiAllowed(settings) {
+  return settings?.photoConsent === "yes";
+}
+
+/** Read fresh from storage, for code outside the workout screen (the AI helper's own check). */
+export async function loadPhotosToAiAllowed() {
+  return photosToAiAllowed(await loadGymMonitorSettings());
+}
 
 /**
  * Build a cam config object for passing to reolinkClient functions.
@@ -66,6 +82,7 @@ export async function loadGymMonitorSettings() {
     if (!VALID_MONITORING_MODES.has(merged.monitoringMode)) merged.monitoringMode = "listen_now";
     if (!VALID_VISION_PROFILES.has(merged.visionProfile)) merged.visionProfile = "balanced";
     merged.requireBeginCommand = !!merged.requireBeginCommand;
+    if (!VALID_PHOTO_CONSENT.has(merged.photoConsent)) merged.photoConsent = "";
 
     // Migrate legacy ipCameraUrl → ipAddress if ipAddress is not yet set
     if (!merged.ipAddress && merged.ipCameraUrl) {
@@ -89,6 +106,7 @@ export async function saveGymMonitorSettings(patchOrSettings) {
     if (!VALID_MONITORING_MODES.has(next.monitoringMode)) next.monitoringMode = "listen_now";
     if (!VALID_VISION_PROFILES.has(next.visionProfile)) next.visionProfile = "balanced";
     next.requireBeginCommand = !!next.requireBeginCommand;
+    if (!VALID_PHOTO_CONSENT.has(next.photoConsent)) next.photoConsent = "";
     await writeScopedRaw(GYM_MONITOR_KEY, JSON.stringify(next));
     return next;
   } catch {

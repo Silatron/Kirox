@@ -2,6 +2,7 @@ import { ACTION_PROMPT_ADDON } from "../lib/aiActions";
 import { buildLiveCoachPolicy, formatExerciseRuleForAI } from "../lib/exerciseRules";
 import { supabase } from "../lib/supabase";
 import { normalizeWorkoutPlan as normalizeWorkoutPlanFromStore } from "./workoutStore";
+import { loadPhotosToAiAllowed } from "./gymMonitorStore";
 
 const ENDPOINT = `${process.env.EXPO_PUBLIC_SUPABASE_URL}/functions/v1/gemini-proxy`;
 const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
@@ -1108,6 +1109,8 @@ Return ONLY valid JSON: {"ready": boolean, "feedback": "max 35 chars — short i
 
 export async function identifyExerciseFromImage({ base64, mimeType = "image/jpeg", exerciseNames = [] } = {}) {
   if (!base64) return { exercise: null, confidence: "low", formNote: null };
+  // Live Train photos go to the AI only after the lifter agreed on the consent screen
+  if (!(await loadPhotosToAiAllowed())) return { exercise: null, confidence: "low", formNote: null };
   const list = exerciseNames.length ? `The session includes: ${exerciseNames.join(", ")}.` : "";
   const prompt = `What gym exercise is the person performing in this photo? ${list}
 Return ONLY JSON: {"exercise": "exact name or null", "confidence": "high|medium|low", "formNote": "one short coaching tip or null"}`;
@@ -1143,6 +1146,7 @@ export async function identifyLoadFromImage({
 } = {}) {
   const empty = { weightKg: null, equipment: "unknown", confidence: "low", evidence: "", barKg: null, perSideKg: null, plates: [], matchesPlan: false, autoAccept: false };
   if (!base64) return empty;
+  if (!(await loadPhotosToAiAllowed())) return empty;
 
   const planned = n(plannedWeightKg, 0) > 0 ? n(plannedWeightKg, 0) : null;
   const prompt = `Identify the load being lifted in this gym camera frame.
@@ -1261,6 +1265,7 @@ Generate specific, actionable adjustments. Return ONLY JSON:
 
 export async function recognizeGymMember({ frameBase64, mimeType = "image/jpeg", members = [] } = {}) {
   if (!frameBase64 || !members.length) return { recognized: false, memberId: null, name: null };
+  if (!(await loadPhotosToAiAllowed())) return { recognized: false, memberId: null, name: null };
   const memberParts = members.flatMap(m => [
     { inlineData: { mimeType: "image/jpeg", data: m.faceBase64 } },
     { text: `Above photo: ${m.name} (id:${m.id})` },
@@ -1301,6 +1306,7 @@ export async function classifyGymActivity({
   faultCounts = {},
 } = {}) {
   if (!base64) return { phase: "unknown" };
+  if (!(await loadPhotosToAiAllowed())) return { phase: "unknown" };
 
   let policy;
   try {
@@ -1420,6 +1426,7 @@ export async function analyzeFormFromImage({
     ? frames.filter((f) => f?.base64).slice(0, 4)
     : (base64 ? [{ base64, mimeType, label: "photo taken just now" }] : []);
   if (!shots.length) throw new Error("No image captured.");
+  if (!(await loadPhotosToAiAllowed())) throw new Error("Photos to the AI are off.");
   const midSet = Array.isArray(frames) && frames.length > 0;
 
   const setContext = [
@@ -1578,6 +1585,7 @@ export async function analyzeFormFromVideo({
   faultCounts = {},
 } = {}) {
   if (!base64) throw new Error("No video data provided.");
+  if (!(await loadPhotosToAiAllowed())) throw new Error("Photos to the AI are off.");
 
   const setContext = [
     setData?.weight ? `Weight: ${setData.weight}kg` : "",

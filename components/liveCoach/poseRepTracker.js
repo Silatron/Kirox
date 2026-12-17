@@ -45,6 +45,11 @@ const AWAY_TIMEOUT_MS = 12000;    // stuck away this long = re-learn the start
 const ABSENT_AFTER_MS = 3500;
 const TORSO_POINTS = [11, 12, 23, 24]; // shoulders and hips
 const PARTIAL_ROM_RATIO = 0.7;
+// Someone walking past moves across the frame; a lifter stays put. A "rep" where the body slid
+// sideways more than this many torso lengths isn't counted (lunges, step-ups and jumps travel, so
+// they're left out of the check)
+const WALK_DRIFT_TORSOS = 1.0;
+const BODY_TRACK_MS = 8000;
 
 function clean(value = "") {
   return String(value ?? "").trim().toLowerCase();
@@ -101,6 +106,73 @@ function torsoVisible(landmarks) {
     if (p && p.v >= MIN_VISIBILITY) seen += 1;
   }
   return seen >= 2;
+}
+
+/**
+ * Two reps that open a set: true when the body moved sideways from the first rep's start to the
+ * second rep's end by more than a torso length (someone walking slowly past). Lifts that travel are
+ * never flagged.
+ */
+export function repsTravelled(first, second, exerciseName = "") {
+  if (travelsDuringRep(exerciseName) || !first?.body || !second?.body) return false;
+  const torso = (first.body.torso + second.body.torso) / 2;
+  return torso > 0 && Math.abs(second.body.toX - first.body.fromX) / torso > WALK_DRIFT_TORSOS;
+}
+
+const PART_NAMES = {
+  11: "shoulders", 12: "shoulders", 13: "elbows", 14: "elbows", 15: "hands", 16: "hands",
+  23: "hips", 24: "hips", 25: "knees", 26: "knees", 27: "feet", 28: "feet",
+};
+
+function inShot(p) {
+  return !!p && p.v >= MIN_VISIBILITY && p.x >= -0.02 && p.x <= 1.02 && p.y >= -0.02 && p.y <= 1.02;
+}
+
+/**
+ * The body part the camera needs for this lift but can't see ("feet", "hands"…), or null when
+ * either side is fully in shot. Null for lifts that aren't counted from a joint, and when nobody's
+ * torso is in view (that's "nobody there", not "out of shot").
+ */
+export function outOfShotPart(landmarks, exerciseName = "", group = "") {
+  if (!Array.isArray(landmarks) || landmarks.length < 29 || !torsoVisible(landmarks)) return null;
+  const joint = jointForExercise(exerciseName, group);
+  if (!joint || joint === "none") return null;
+  let firstMissing = null;
+  for (const triple of JOINT_POINTS[joint]) {
+    const missing = triple.find((idx) => !inShot(point(landmarks, idx)));
+    if (missing == null) return null;
+    // The end of the chain (feet, hands) is what a frame usually cuts off, so name that first
+    if (firstMissing == null || triple.indexOf(missing) > triple.indexOf(firstMissing)) firstMissing = missing;
+  }
+  return PART_NAMES[firstMissing] || "body";
+}
+
+/** Torso centre and length (aspect-corrected), or null when the torso isn't clear. */
+function bodyFrame(landmarks, aspect = 1) {
+  const pts = TORSO_POINTS.map((idx) => point(landmarks, idx));
+  if (pts.some((p) => !p || p.v < MIN_VISIBILITY)) return null;
+  const [ls, rs, lh, rh] = pts;
+  const sx = ((ls.x + rs.x) / 2) * aspect;
+  const sy = (ls.y + rs.y) / 2;
+  const hx = ((lh.x + rh.x) / 2) * aspect;
+  const hy = (lh.y + rh.y) / 2;
+  const torso = Math.hypot(sx - hx, sy - hy);
+  if (!(torso > 0.02)) return null;
+  return { cx: (sx + hx) / 2, torso };
+}
+
+/** Lifts where the body travels on purpose, so sideways drift doesn't mean someone else. */
+export function travelsDuringRep(exerciseName = "") {
+  return /\b(lunge|lunges|walking|step.?ups?|jumps?|jumping|skater|sled|carry|carries)\b/.test(clean(exerciseName));
+}
+
+/** How far the body slid sideways between two times, in torso lengths (null without enough frames). */
+function sidewaysDrift(track, from, to) {
+  const span = track.filter((f) => f.t >= from && f.t <= to);
+  if (span.length < 3) return null;
+  const xs = span.map((f) => f.cx);
+  const torso = span.map((f) => f.torso).sort((a, b) => a - b)[Math.floor(span.length / 2)];
+  return (Math.max(...xs) - Math.min(...xs)) / torso;
 }
 
 function angleAt(a, b, c, aspect = 1) {
@@ -360,6 +432,10 @@ export function createPoseRepTracker(exerciseName = "", group = "", options = {}
     lastSeenAt: 0,
     lastAngle: null,
     firstMoveAt: 0,
+    // Recent torso positions, to tell a lifter (stays put) from someone walking past
+    bodyTrack: [],
+    checkDrift: !travelsDuringRep(exerciseName),
+    walkPastRejected: 0,
   };
 }
 
@@ -387,6 +463,31 @@ export function updatePoseRepTracker(tracker, landmarks, meta = {}) {
   let sawJoint = false;
   let mainKey = null;
 
+  const body = bodyFrame(landmarks, aspect);
+  if (body) {
+    tracker.bodyTrack = tracker.bodyTrack || [];
+    tracker.bodyTrack.push({ t, cx: body.cx, torso: body.torso });
+    while (tracker.bodyTrack.length && t - tracker.bodyTrack[0].t > BODY_TRACK_MS) tracker.bodyTrack.shift();
+  }
+  // The body slid across the frame during this "rep": someone walking past, not a lift
+  const walkedPast = (rep) => {
+    if (!tracker.bodyTrack?.length) return false;
+    const from = rep.at - (rep.outMs || 0) - (rep.backMs || 0);
+    const drift = sidewaysDrift(tracker.bodyTrack, from, rep.at);
+    // Where the body was at the start and end of the rep, so a set's first reps can be checked
+    // together: a walker keeps going, a lifter comes back to the same spot
+    const at = (when) => {
+      let best = null;
+      for (const f of tracker.bodyTrack) if (!best || Math.abs(f.t - when) < Math.abs(best.t - when)) best = f;
+      return best;
+    };
+    const a = at(from);
+    const b = at(rep.at);
+    if (a && b) rep.body = { fromX: a.cx, toX: b.cx, torso: (a.torso + b.torso) / 2 };
+    if (drift != null) rep.drift = Math.round(drift * 100) / 100;
+    return tracker.checkDrift && drift != null && drift > WALK_DRIFT_TORSOS;
+  };
+
   const countRep = (rep, joint, angle) => {
     // One-sided and alternating lifts: compare like with like (every other rep is the same leg forward)
     const n = tracker.reps.length;
@@ -413,6 +514,11 @@ export function updatePoseRepTracker(tracker, landmarks, meta = {}) {
       const rep = updateCycle(cycle, read.angle, t);
       if (result.angle == null || cycle.state === "away") { result.angle = Math.round(read.angle); mainKey = key; }
       if (cycle.state === "away" && !tracker.firstMoveAt) tracker.firstMoveAt = t;
+      if (rep && !result.repCounted && walkedPast(rep)) {
+        tracker.walkPastRejected += 1;
+        result.walkPast = true;
+        continue;
+      }
       if (rep && !result.repCounted && t - tracker.lastRepAt >= tracker.minRepMs) {
         rep.side = read.side;
         countRep(rep, tracker.joint, read.angle);
@@ -433,6 +539,11 @@ export function updatePoseRepTracker(tracker, landmarks, meta = {}) {
 
       if (rep && !result.repCounted) {
         if (t - tracker.lastRepAt < tracker.minRepMs) continue;
+        if (walkedPast(rep)) {
+          tracker.walkPastRejected += 1;
+          result.walkPast = true;
+          continue;
+        }
         if (!tracker.joint) {
           // Auto mode: lock onto the first joint that completes a clean rep
           tracker.joint = joint;

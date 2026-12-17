@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { WebView } from "react-native-webview";
 import { saveCoachAudioSettings } from "./coachAudioStore";
 import { speakListenNow } from "./coachAudioEngine";
-import { getCamConfig, saveGymMonitorSettings, saveGymMonitorState } from "./gymMonitorStore";
+import { getCamConfig, photosToAiAllowed, saveGymMonitorSettings, saveGymMonitorState } from "./gymMonitorStore";
 import { reolinkLogin, reolinkSnap, reolinkLiveHtml } from "../lib/reolinkClient";
 import { identifyExerciseFromImage } from "./aiHelper";
 import PoseCameraView from "./liveCoach/PoseCameraView";
@@ -60,6 +60,7 @@ export default function GymMonitorPanel({
   cameraLoad,
   onConfirmCameraLoad,
   onDismissCameraLoad,
+  onReviewPhotoConsent,
 }) {
   // (hidden-panel check moved below the hooks — returning before them crashes React)
 
@@ -74,6 +75,7 @@ export default function GymMonitorPanel({
   const AMBER   = theme.orange;
 
   const monEnabled    = !!gymMonitorSettings?.enabled;
+  const photosOn      = photosToAiAllowed(gymMonitorSettings);
   const cameraSource  = gymMonitorSettings?.cameraSource || "device";
   const isIpCam       = cameraSource === "ip_camera";
   // On-device body tracking unless turned off or the WebView camera itself failed
@@ -140,7 +142,7 @@ export default function GymMonitorPanel({
 
   // Exercise identification loop — every 5s while a set is in progress
   useEffect(() => {
-    if (!isIpCam || !monEnabled || monitorPhase !== "exercising" || autoRestActive) {
+    if (!isIpCam || !monEnabled || !photosOn || monitorPhase !== "exercising" || autoRestActive) {
       clearTimeout(detectTimer.current);
       return;
     }
@@ -192,7 +194,7 @@ export default function GymMonitorPanel({
     detectAgree.current = 0;
     identify();
     return () => { cancelled = true; clearTimeout(detectTimer.current); };
-  }, [isIpCam, monEnabled, monitorPhase, autoRestActive, currentExerciseName]);
+  }, [isIpCam, monEnabled, photosOn, monitorPhase, autoRestActive, currentExerciseName]);
 
   // ── Save camera settings ──────────────────────────────────────────────────
   async function saveCameraSettings() {
@@ -802,6 +804,34 @@ export default function GymMonitorPanel({
                 </TouchableOpacity>
               </View>
             )}
+
+            {/* ── Photos to the AI (asked once on the consent screen) ── */}
+            <TouchableOpacity
+              style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10, paddingHorizontal: 12, backgroundColor: CARD2, borderRadius: 12, borderWidth: 1, borderColor: !photosOn && isIpCam ? AMBER + "88" : BORDER }}
+              onPress={async () => {
+                if (!photosOn) {
+                  onReviewPhotoConsent?.();
+                  return;
+                }
+                const patch = { photoConsent: "no", photoConsentAt: new Date().toISOString() };
+                const saved = await saveGymMonitorSettings(patch).catch(() => null);
+                if (saved) setGymMonitorSettings(saved);
+                else setGymMonitorSettings(p => ({ ...(p || {}), ...patch }));
+              }}
+              activeOpacity={0.85}
+            >
+              <View style={{ flex: 1 }}>
+                <Text style={{ color: TEXT, fontSize: 12, fontWeight: "900" }}>Photos to the AI: {photosOn ? "on" : "off"}</Text>
+                <Text style={{ color: !photosOn && isIpCam ? AMBER : MUTED, fontSize: 11, fontWeight: "700", marginTop: 2 }}>
+                  {photosOn
+                    ? "Form checks and weight reads use photos from your sets."
+                    : isIpCam
+                      ? "The IP camera can't follow your sets without this. The phone camera counts reps on the phone."
+                      : "Reps are counted on the phone. No form checks or weight reads."}
+                </Text>
+              </View>
+              <Text style={{ color: PRIMARY, fontSize: 12, fontWeight: "900" }}>{photosOn ? "Turn off" : "Review"}</Text>
+            </TouchableOpacity>
 
             {/* ── Debug panel ── */}
             <TouchableOpacity onPress={() => setDebugOpen(o => !o)} style={{ paddingVertical: 6 }}>

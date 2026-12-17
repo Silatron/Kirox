@@ -55,7 +55,7 @@ import {
   processPoseLandmarks,
   resetRepCounter,
 } from "./liveCoach/repCounterEngine";
-import { isUnilateralExercise } from "./liveCoach/poseRepTracker";
+import { isUnilateralExercise, outOfShotPart, repsTravelled } from "./liveCoach/poseRepTracker";
 import {
   findLastSessionWeight,
   findMemoryWeight,
@@ -79,12 +79,14 @@ import {
 import Svg, { Circle, Line, Rect } from "react-native-svg";
 import { loadCoachAudioSettings, saveCoachAudioSettings } from "./coachAudioStore";
 import { speakInSetCue, speakRestStarted, speakRestReady, speakRestWarning, speakListenNow, speakFormCue, speakSafetyDebrief, stopCoachSpeech } from "./coachAudioEngine";
-import { createLiveSetCoach, isEccentricFirst, onLiveRep, summariseLiveSet, planNextSetLoad, adaptRemainingSets } from "../lib/liveSetCoach";
+import { createLiveSetCoach, isEccentricFirst, isWarmupSet, loadReadVerdict, onLiveRep, summariseLiveSet, planNextSetLoad, adaptRemainingSets } from "../lib/liveSetCoach";
+import { getRangeHistory, loadRangeBaselines, recordRangeSet } from "./rangeBaselineStore";
 import { createFormFrameBuffer, resetFormFrames, pruneFormFrames, addFormFrame, pickFormFrames, describeFrame, describeMeasuredSet, keepCountedRepFrames, needsSideOnCamera } from "../lib/formFrames";
 import { loadGymMonitorSettings, saveGymMonitorSettings, loadGymMonitorState, saveGymMonitorState, clearGymMonitorState } from "./gymMonitorStore";
 import GymMonitorPanel from "./GymMonitorPanel";
 import { reolinkSnap, reolinkLogin } from "../lib/reolinkClient";
-import { getCamConfig } from "./gymMonitorStore";
+import { getCamConfig, photosToAiAllowed } from "./gymMonitorStore";
+import PhotoConsentModal from "./PhotoConsentModal";
 
 async function videoUriToBase64(uri) {
   const b64 = await FileSystem.readAsStringAsync(uri, { encoding: FileSystem.EncodingType.Base64 });
@@ -109,6 +111,8 @@ async function fetchIpCameraSnapshot(url) {
 // Camera presence cue: body must be tracked this long before "ready", and gone this long to re-arm
 const PRESENCE_LOCK_MS = 800;
 const PRESENCE_REARM_MS = 4000;
+// Part of the body cut off by the frame this long, while setting up, gets one "step back" line
+const OUT_OF_SHOT_MS = 2500;
 
 function uid(prefix = "id") {
   return `${prefix}_${Math.random().toString(36).slice(2, 9)}_${Date.now()}`;
@@ -1996,6 +2000,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
   // On-device body tracking + camera weight read
   const [poseStatus, setPoseStatus] = useState(null); // { stage, message, delegate }
   const [poseSetSummary, setPoseSetSummary] = useState(null);
+  const [photoConsentOpen, setPhotoConsentOpen] = useState(false);
   const [cameraLoad, setCameraLoad] = useState(null); // identifyLoadFromImage result + { exerciseId, setIndex }
   const cameraLoadRef = useRef(null);
   const loadIdBusyRef = useRef(false);
@@ -2012,6 +2017,8 @@ export default function ActiveWorkoutScreen({ onExit }) {
   const watchGenRef = useRef(0);
   // First pose rep while resting — only becomes a set once a second rep follows
   const pendingFirstRepRef = useRef(null);
+  const warmupSetRef = useRef(null);       // exercise id while a camera set started as a warm-up is going
+  const warmupHintSaidRef = useRef(false); // "Warming up first? Tap Warm-up…", once a session
   const absentCountRef = useRef(0);
   // Delayed coach actions (form snapshot, weight prompt) — cleared when the session ends
   const coachTimeoutsRef = useRef([]);
@@ -2037,6 +2044,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
   const formFrameRepRef = useRef(0);
   const setFramesRef = useRef(null);       // { exerciseId, frames, reps, joint, at }
   const sideOnHintRef = useRef(new Set()); // exercises the "film side-on" hint was spoken for
+  const outOfShotRef = useRef({ part: null, since: 0, said: new Set() }); // "your feet are out of shot", once per exercise
   const setCoachHistoryRef = useRef({});     // per exercise: which in-set lines were said, across sets
   const [loadOffer, setLoadOffer] = useState(null); // { exerciseId, setIndex, deltaKg, nextWeight }
   const dismissRestModalRef = useRef(null);
@@ -2325,6 +2333,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
 
   useEffect(() => {
     loadCoachAudioSettings().then(setCoachAudioSettings).catch(() => {});
+    loadRangeBaselines().catch(() => {});
     loadGymMonitorSettings().then((s) => {
       setGymMonitorSettings(s);
       // If monitoring was left enabled from a previous session, restart watch loop once camera is ready
@@ -2346,6 +2355,18 @@ export default function ActiveWorkoutScreen({ onExit }) {
   useEffect(() => {
     activeRef.current = active;
   }, [active]);
+
+  // Before any Live Train photo goes to the AI: asked once, the first time Live Train is on
+  useEffect(() => {
+    if (gymMonitorSettings?.enabled && gymMonitorSettings?.photoConsent === "") setPhotoConsentOpen(true);
+  }, [gymMonitorSettings?.enabled, gymMonitorSettings?.photoConsent]);
+
+  const answerPhotoConsent = async (allow) => {
+    setPhotoConsentOpen(false);
+    const patch = { photoConsent: allow ? "yes" : "no", photoConsentAt: new Date().toISOString() };
+    const saved = await saveGymMonitorSettings(patch).catch(() => null);
+    setGymMonitorSettings((prev) => saved || { ...(prev || {}), ...patch });
+  };
 
   // Phone on a stand: don't let the screen lock mid-workout while the camera coach is on —
   // a locked screen pauses the camera and body tracking
@@ -2763,7 +2784,12 @@ export default function ActiveWorkoutScreen({ onExit }) {
       // should treat the lifter as resting so it doesn't end the same set again
       const liveCoach = liveSetCoachRef.current;
       if (liveCoach && currentExerciseRef.current?.id === exercise.id) {
+        // Ticked as a working set, whatever the Warm-up button said when the set started
+        liveCoach.warmup = false;
+        warmupSetRef.current = null;
         const liveResult = summariseLiveSet(liveCoach);
+        const tickJoint = repCounterRef.current?.pose?.joint;
+        if (liveResult?.rangeEntry && tickJoint) recordRangeSet(exercise.name, tickJoint, liveResult.rangeEntry).catch(() => {});
         liveSetCoachRef.current = null;
         liveSetResultRef.current = liveResult?.summary ? { ...liveResult, exerciseId: exercise.id, at: Date.now() } : null;
       }
@@ -2816,6 +2842,10 @@ export default function ActiveWorkoutScreen({ onExit }) {
           ...(prev.done || {}),
           [exercise.id]: currentDone,
         },
+        // A working set is done, so warm-ups for this exercise are over
+        ...(!alreadyDone && prev.warmupMode?.[exercise.id]
+          ? { warmupMode: { ...prev.warmupMode, [exercise.id]: false } }
+          : {}),
       };
     });
     // The toggle itself is done; the coaching below can take a while and shouldn't block an untick
@@ -2877,8 +2907,9 @@ export default function ActiveWorkoutScreen({ onExit }) {
           coachAction: coachResult?.action || null,
           exerciseName: exercise.name || "",
         });
-        // Short reps mean the weight isn't owned yet: no increase after a set with partials
-        if (freshLive?.partials > 0) {
+        // Short reps mean the weight isn't owned yet: no increase after a set with partials, or reps
+        // shallower than the lifter's usual range
+        if (freshLive?.partials > 0 || freshLive?.shallow > 0) {
           if (loadPlan.deltaKg > 0) loadPlan.deltaKg = 0;
           loadPlan.suggestKg = 0;
         }
@@ -3913,6 +3944,8 @@ export default function ActiveWorkoutScreen({ onExit }) {
   const captureSetFrame = (exercise, rep, position, info = {}) => {
     if (!exercise?.id) return;
     if (gymMonitorSettings?.cameraSource === "ip_camera") return;
+    // Frames are only taken to be sent for the form check
+    if (!photosToAiAllowed(gymMonitorSettings)) return;
     const cam = cameraRef.current;
     if (!cam || !cameraReady) return;
     if (formFrameBusyRef.current >= 2) return;
@@ -4047,6 +4080,8 @@ export default function ActiveWorkoutScreen({ onExit }) {
   };
 
   const watchTick = async (gen) => {
+    // Every watch check sends a photo to the AI
+    if (!photosToAiAllowed(gymMonitorSettings)) return;
     const isIpCam = gymMonitorSettings?.cameraSource === "ip_camera";
     if (!isIpCam && (!cameraRef.current || !cameraReady)) return;
     if (isIpCam && !getCamConfig(gymMonitorSettings).baseUrl) return;
@@ -4257,7 +4292,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
 
   // ── Camera weight read (plates / dumbbell markings) ─────────────────────────
   const identifyLoadForSet = async (exercise) => {
-    if (!exercise?.id || loadIdBusyRef.current) return;
+    if (!exercise?.id || loadIdBusyRef.current || !photosToAiAllowed(gymMonitorSettings)) return;
     const curr = activeRef.current;
     if (!curr) return;
     const sets = getDisplaySets(curr, exercise);
@@ -4326,12 +4361,13 @@ export default function ActiveWorkoutScreen({ onExit }) {
   // ── On-device body tracking (PoseCameraView) ────────────────────────────────
   // One short "ready" cue when the camera first locks on to you, instead of
   // nagging while you set up. Re-arms after you've been out of view a few seconds.
-  const announcePresence = (visible, t) => {
+  // holdBack: in view but part of the body is cut off, so "Got you" waits until all of them is in shot
+  const announcePresence = (visible, t, holdBack = false) => {
     const p = presenceRef.current;
     if (visible) {
       p.goneSince = 0;
       if (!p.seenSince) p.seenSince = t;
-      if (!p.announced && t - p.seenSince >= PRESENCE_LOCK_MS && monitorPhaseRef.current !== "exercising") {
+      if (!p.announced && !holdBack && t - p.seenSince >= PRESENCE_LOCK_MS && monitorPhaseRef.current !== "exercising") {
         p.announced = true;
         // Walking back into view mid-rest, or just after "Ready": the rest timer and "Ready" were the cue,
         // and "Got you" on top would cut them off
@@ -4343,6 +4379,12 @@ export default function ActiveWorkoutScreen({ onExit }) {
         if (ex?.id && needsSideOnCamera(ex.name) && !sideOnHintRef.current.has(ex.id)) {
           sideOnHintRef.current.add(ex.id);
           speakInSetCue("Got you. For this one, turn the phone side-on so I can see your hips.", "cue").catch(() => {});
+        } else if (ex?.id && !warmupHintSaidRef.current && !activeRef.current?.warmupMode?.[ex.id]
+          && !Object.values(activeRef.current?.done || {}).some((m) => Object.values(m || {}).some(Boolean))
+          && !Object.values(activeRef.current?.warmups || {}).some((list) => list?.length)) {
+          // First set of the session: ramp-up sets would otherwise be logged as working sets
+          warmupHintSaidRef.current = true;
+          speakInSetCue("Got you. Warming up first? Tap Warm-up so I keep those sets off your working sets.", "cue").catch(() => {});
         } else {
           speakInSetCue("Got you. Start when you're ready.", "cue").catch(() => {});
         }
@@ -4352,6 +4394,33 @@ export default function ActiveWorkoutScreen({ onExit }) {
       if (!p.goneSince) p.goneSince = t;
       if (p.announced && t - p.goneSince >= PRESENCE_REARM_MS) p.announced = false;
     }
+  };
+
+  // Feet, knees or hands cut off by the frame give silent bad counts: said once per exercise while
+  // setting up, never mid-set
+  const warnOutOfShot = (ex, part, t) => {
+    const o = outOfShotRef.current;
+    if (!part || monitorPhaseRef.current === "exercising") {
+      o.part = null;
+      o.since = 0;
+      return;
+    }
+    if (o.part !== part) {
+      o.part = part;
+      o.since = t;
+      return;
+    }
+    if (t - o.since < OUT_OF_SHOT_MS || o.said.has(ex.id)) return;
+    if (sessionOverRef.current || !gymMonitorSettings?.enabled) return;
+    o.said.add(ex.id);
+    // This line stands in for "Got you"
+    presenceRef.current.announced = true;
+    speakInSetCue(
+      part === "body"
+        ? "You're partly out of shot. Move the phone back a bit so I can see all of you."
+        : `Your ${part} are out of shot. Move the phone back a bit so I can see all of you.`,
+      "cue"
+    ).catch(() => {});
   };
 
   // Body tracking dropping out is said once, so the lifter knows reps aren't being counted
@@ -4376,6 +4445,53 @@ export default function ActiveWorkoutScreen({ onExit }) {
     ).catch(() => {});
   };
 
+  // ── Warm-up sets ────────────────────────────────────────────────────────────
+  // Kept on their own list, not on the working sets, so they don't count toward PRs, weight changes,
+  // the form check, the debrief or "last set". A set is a warm-up when the Warm-up button is on, or
+  // when the camera clearly read a weight well under the plan before any working set.
+  const workingSetsDone = (exId) => Object.values(activeRef.current?.done?.[exId] || {}).some(Boolean);
+
+  const setWarmupMode = (exId, on) => patchActive((prev) => ({
+    ...prev,
+    warmupMode: { ...(prev.warmupMode || {}), [exId]: !!on },
+  })).catch(() => {});
+
+  // The camera's clear weight read for this set against the plan ("light", "working" or null)
+  const cameraLoadVerdict = (exId) => {
+    const c = cameraLoadRef.current;
+    return c && c.exerciseId === exId ? loadReadVerdict(c) : null;
+  };
+
+  const finishWarmupSet = (ex, reps, { auto = false } = {}) => {
+    const c = cameraLoadRef.current;
+    const weight = c?.exerciseId === ex.id && c.confidence === "high" && Number(c.weightKg) > 0 ? Number(c.weightKg) : null;
+    const earlier = (activeRef.current?.warmups?.[ex.id] || []).length;
+    patchActive((prev) => ({
+      ...prev,
+      warmups: {
+        ...(prev.warmups || {}),
+        [ex.id]: [...(prev.warmups?.[ex.id] || []), { reps, weight, auto, at: Date.now() }],
+      },
+    })).catch(() => {});
+    // The light read belongs to the warm-up, not to set 1
+    cameraLoadRef.current = null;
+    setCameraLoad(null);
+    liveSetResultRef.current = null;
+    // Warm-up frames aren't sent for a form check
+    resetFormFrames(formFramesRef.current);
+    formFrameRepRef.current = 0;
+    const restSec = 60;
+    startAutoRest(restSec);
+    const lead = auto
+      ? `${reps} rep${reps === 1 ? "" : "s"} at ${weight} kilos. That's light for today, so I've kept it as a warm-up.`
+      : `Warm-up done, ${reps} rep${reps === 1 ? "" : "s"}.`;
+    // Said from the second warm-up on, so the button isn't left on into the working sets
+    const tail = !auto && earlier >= 1 ? "Turn warm-up off when you start your working sets." : "";
+    speakRestStarted(restSec, "", lead, tail, { logged: false }).catch(() => {});
+    resetRepCounter(repCounterRef.current, ex.name || "");
+    configureForExercise(repCounterRef.current, ex.name || "");
+  };
+
   const finishPoseSet = () => {
     monitorPhaseRef.current = "resting";
     setMonitorPhase("resting");
@@ -4386,10 +4502,32 @@ export default function ActiveWorkoutScreen({ onExit }) {
     const summary = getPoseSetSummary(counter);
     const ex = currentExerciseRef.current;
     const curr = activeRef.current;
-    const liveResult = liveSetCoachRef.current ? summariseLiveSet(liveSetCoachRef.current) : null;
+    const joint = counter?.pose?.joint || null;
+    // Warm-up or working set: the button, checked against the camera's weight read when there is one
+    const startedAsWarmup = !!ex && warmupSetRef.current === ex.id;
+    warmupSetRef.current = null;
+    const verdict = ex ? cameraLoadVerdict(ex.id) : null;
+    const asWarmup = !!ex && !!curr && isWarmupSet({
+      warmupButton: startedAsWarmup,
+      verdict,
+      workingSetsDone: workingSetsDone(ex.id),
+      reps: engineReps,
+    });
+    // Warm-up button left on, but the weight is the working weight: working sets have started
+    if (startedAsWarmup && !asWarmup && ex) setWarmupMode(ex.id, false);
+    const coachState = liveSetCoachRef.current;
+    if (coachState) coachState.warmup = asWarmup;
+    const liveResult = coachState ? summariseLiveSet(coachState) : null;
     liveSetCoachRef.current = null;
     liveSetResultRef.current = liveResult && ex ? { ...liveResult, exerciseId: ex.id, at: Date.now() } : null;
     if (summary?.reps) setPoseSetSummary({ ...summary, exerciseName: counter.exerciseName, rpe: liveResult?.rpe || null });
+
+    if (asWarmup) {
+      finishWarmupSet(ex, engineReps, { auto: !startedAsWarmup });
+      return;
+    }
+    // Learn the lifter's usual range from their working sets
+    if (ex && engineReps > 0 && liveResult?.rangeEntry && joint) recordRangeSet(ex.name, joint, liveResult.rangeEntry).catch(() => {});
 
     if (ex && curr && engineReps > 0) {
       const exSets = getDisplaySets(curr, ex);
@@ -4427,7 +4565,10 @@ export default function ActiveWorkoutScreen({ onExit }) {
   poseHandlerRef.current = ({ landmarks, t, aspect }) => {
     const ex = currentExerciseRef.current;
     if (!ex || finishingRef.current) return;
-    announcePresence(Array.isArray(landmarks) && landmarks.length > 0, t);
+    const inView = Array.isArray(landmarks) && landmarks.length > 0;
+    const cutOff = inView ? outOfShotPart(landmarks, ex.name || "", ex.group || "") : null;
+    warnOutOfShot(ex, cutOff, t);
+    announcePresence(inView, t, !!cutOff && !outOfShotRef.current.said.has(ex.id));
     const counter = repCounterRef.current;
     if (cleanText(counter.exerciseName).toLowerCase() !== cleanText(ex.name).toLowerCase()) {
       resetRepCounter(counter, ex.name || "");
@@ -4469,9 +4610,10 @@ export default function ActiveWorkoutScreen({ onExit }) {
       // Alternating lunges and split squats: the tracked knee bends less when the other leg is forward,
       // so only a big range mismatch means a fidget there
       const oneSided = isUnilateralExercise(ex.name || "");
-      const looksDifferent = oneSided
+      // Someone walking slowly past: the body keeps moving sideways from one "rep" to the next
+      const looksDifferent = repsTravelled(held, r.rep, ex.name || "") || (oneSided
         ? romRatio < 0.5
-        : romRatio < 0.65 || Math.abs((held.turnAngle ?? 0) - (r.rep.turnAngle ?? 0)) > 20;
+        : romRatio < 0.65 || Math.abs((held.turnAngle ?? 0) - (r.rep.turnAngle ?? 0)) > 20);
       if (looksDifferent) {
         dropFirstPoseRep(counter);
         pendingFirstRepRef.current = r.rep;
@@ -4504,8 +4646,15 @@ export default function ActiveWorkoutScreen({ onExit }) {
       const rawPlanReps = cleanText(ex.sets?.[idx]?.reps);
       const shownReps = String(setLike.plannedReps || setLike.reps || "");
       const coachTarget = rawPlanReps && parseRepTarget(rawPlanReps) === shownReps ? rawPlanReps : shownReps;
+      // Warm-up button on and no working set yet: counted and kept safe, but no targets or pushes
+      const warmup = !!activeRef.current?.warmupMode?.[ex.id] && !workingSetsDone(ex.id);
+      warmupSetRef.current = warmup ? ex.id : null;
       liveSetCoachRef.current = createLiveSetCoach({
         exerciseName: ex.name,
+        warmup,
+        // This lifter's past working sets, so a shallow set isn't called full range
+        rangeHistory: getRangeHistory(ex.name, r.rep?.joint || counter.pose?.joint),
+        unilateral: isUnilateralExercise(ex.name || ""),
         targetReps: coachTarget,
         mode: coachAudioSettings?.mode || "listen_now",
         // Last set's cue from the form check, said once early in this set
@@ -4552,6 +4701,12 @@ export default function ActiveWorkoutScreen({ onExit }) {
   // Otherwise form is only judged from frames taken during the set; no frames, no verdict.
   const captureAndAnalyze = async (exercise, sets, doneMap, extras = {}) => {
     if (videoAnalyzingRef.current[exercise.id]) return;
+    if (!photosToAiAllowed(gymMonitorSettings)) {
+      // Pressed by hand: show what saying yes means. Otherwise the set's frames just aren't sent
+      if (extras.manual) setPhotoConsentOpen(true);
+      else takeSetFrames(exercise);
+      return;
+    }
     const isIpCam = gymMonitorSettings?.cameraSource === "ip_camera";
     const handoff = extras.manual ? null : takeSetFrames(exercise);
     const setFrames = handoff?.frames || [];
@@ -4723,6 +4878,10 @@ export default function ActiveWorkoutScreen({ onExit }) {
 
   // Keep recordAndAnalyze for the rest-modal manual flow (video)
   const recordAndAnalyze = async (exercise, sets, doneMap) => {
+    if (!photosToAiAllowed(gymMonitorSettings)) {
+      setPhotoConsentOpen(true);
+      return;
+    }
     const { status } = await ImagePicker.requestCameraPermissionsAsync();
     if (status !== "granted") {
       Alert.alert("Camera access needed", "Allow camera access in Settings to record your technique.");
@@ -5564,6 +5723,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
           cameraLoad={cameraLoad}
           onConfirmCameraLoad={confirmCameraLoad}
           onDismissCameraLoad={dismissCameraLoad}
+          onReviewPhotoConsent={() => setPhotoConsentOpen(true)}
           onSnapshotNow={currentExercise ? () => {
             const sets = getDisplaySets(active, currentExercise);
             const doneMap = active.done?.[currentExercise.id] || {};
@@ -5571,6 +5731,13 @@ export default function ActiveWorkoutScreen({ onExit }) {
           } : null}
           sessionExercises={exercises.map(e => ({ id: e.id, name: e.name }))}
           onExerciseSwitch={handleCameraExerciseSwitch}
+        />
+        <PhotoConsentModal
+          visible={photoConsentOpen}
+          theme={theme}
+          isIpCamera={gymMonitorSettings?.cameraSource === "ip_camera"}
+          onAllow={() => answerPhotoConsent(true)}
+          onDecline={() => answerPhotoConsent(false)}
         />
 
         {exercises.map((exercise, exIndex) => {
@@ -5798,6 +5965,12 @@ export default function ActiveWorkoutScreen({ onExit }) {
                   })()}
 
 
+                  {(active.warmups?.[exercise.id] || []).length > 0 && (
+                    <Text style={{ color: MUTED, fontSize: 12, fontWeight: "800", marginBottom: 6 }}>
+                      Warm-ups · {(active.warmups[exercise.id] || []).map((w) => (w.weight ? `${w.weight}kg × ${w.reps}` : `${w.reps} reps`)).join(" · ")}
+                    </Text>
+                  )}
+
                   <View style={styles.setHeader}>
                     <Text style={[styles.colHead, { flex: 0.5 }]}>TAP</Text>
                     <Text style={[styles.colHead, { flex: 1.4 }]}>KG</Text>
@@ -5984,6 +6157,16 @@ export default function ActiveWorkoutScreen({ onExit }) {
                     <TouchableOpacity style={styles.actionChipPrimary} onPress={() => startReplaceExercise(exercise.id)}>
                       <Text style={styles.actionChipPrimaryText}>Swap</Text>
                     </TouchableOpacity>
+                    {!Object.values(doneMap || {}).some(Boolean) ? (
+                      <TouchableOpacity
+                        style={[styles.actionChip, active.warmupMode?.[exercise.id] && { borderColor: AMBER + "88", backgroundColor: AMBER + "22" }]}
+                        onPress={() => setWarmupMode(exercise.id, !active.warmupMode?.[exercise.id])}
+                      >
+                        <Text style={[styles.actionChipText, active.warmupMode?.[exercise.id] && { color: AMBER }]}>
+                          {active.warmupMode?.[exercise.id] ? "Warm-up on" : "Warm-up"}
+                        </Text>
+                      </TouchableOpacity>
+                    ) : null}
                     {!isCurrentExercise && (active.skipped?.[exercise.id] || isExerciseOpen(active, exercise)) ? (
                       <TouchableOpacity style={styles.actionChipPrimary} onPress={() => focusExercise(exercise.id)}>
                         <Text style={styles.actionChipPrimaryText}>{active.skipped?.[exercise.id] ? "Resume" : "Do now"}</Text>
