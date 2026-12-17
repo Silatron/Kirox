@@ -1383,6 +1383,7 @@ export async function analyzeFormFromImage({
   coachingFocus = "",
   recentIssues = [],
   faultCounts = {},
+  setContext: where = null,
 } = {}) {
   // frames: [{ base64, mimeType, label }] taken during the set. A lone base64 is a photo the
   // lifter asked for by hand.
@@ -1413,6 +1414,15 @@ export async function analyzeFormFromImage({
   }
 
   const measuredLines = (Array.isArray(measured) ? measured : []).filter(Boolean);
+  // Where this set sits in the exercise, and what the coach said last set
+  const w = where || {};
+  const placeLines = [
+    w.setNo && w.setsTotal ? `This was set ${w.setNo} of ${w.setsTotal}${w.isLastSet ? ", the last set of this exercise today" : ""}.` : "",
+    w.previousSetReps ? `Previous set: ${w.previousSetReps} reps${w.previousSetWeight ? ` at ${w.previousSetWeight}kg` : ""}.` : "",
+    w.loadDecision ? `The app already told them about the weight: "${String(w.loadDecision).slice(0, 140)}"` : "",
+    w.previousDebrief?.say ? `What you said after the previous set: "${String(w.previousDebrief.say).slice(0, 160)}"` : "",
+    w.previousDebrief?.fault ? `The fault you called then: ${String(w.previousDebrief.fault).slice(0, 120)}` : "",
+  ].filter(Boolean);
   const frameList = shots.map((f, i) => `Image ${i + 1}: ${f.label || "during the set"}`).join("\n");
 
   const prompt = `
@@ -1422,27 +1432,36 @@ ${measuredLines.length ? "- what on-device body tracking measured on every rep" 
 
 Exercise: ${exerciseName}
 ${setContext ? `Set: ${setContext}` : ""}
+${placeLines.length ? placeLines.join("\n") : ""}
 ${frameList}
 ${measuredLines.length ? `\nMeasured on the set:\n${measuredLines.map((l) => `- ${l}`).join("\n")}` : ""}
 ${ruleBlock ? `\nWhat to look out for on this lift (a checklist, not a list of things to report):\n${ruleBlock}` : ""}
 
 How to judge:
-- Only call a fault you can clearly see in the images or that the measurements show. Name the rep it showed on.
+- First check the images show ${exerciseName}. If they show a different movement, set exerciseMatch false and leave fault, say and nextSetCue empty.
+- If more than one person is visible, judge only the one doing the lift nearest the camera. If you can't tell who, athleteVisible false.
+- A blurred or dark image is not evidence. A fault must show in at least two images, or in one image plus a measurement.
+- Joint angles come from a single 2D camera and can be off by 10-15° when the lifter isn't side-on. Don't call depth or range on one angle alone.
+- Only call a fault you can clearly see or that the measurements show. Name the rep it showed on.
 - Never judge from someone standing between reps, setting up or racking. If no image shows a rep, say so.
 - Most sets don't need a correction. If nothing clearly needs fixing, leave "fault" empty. Don't invent one.
-- If the last set had the same issue (see last set issue / escalation above), be firmer and use a different cue.
-- Don't talk about changing the weight. The app makes that call.
+- If you called a fault last set: say whether it got better or stayed. If it stayed, be firmer and use a different cue.
+- Compare with the previous set when it helps ("one more than last set", "the same eight, cleaner").
+- Don't talk about changing the weight; the app has made that call (quoted above if it said anything). Never contradict it.
+- Keep any target inside the planned reps. On a 6-8 set, chase 8, not 10.
+- On the last set of the exercise there is no next set: give one thing to take into next session instead.
 
 How to talk ("say"):
 - Like a good coach talking to the lifter between sets: plain spoken words, contractions, honest.
 - 1 or 2 short sentences, under 22 words. One point that matters, then what to do next set.
 - No cheerleading ("great job", "awesome", "keep it up"), no jargon ("RPE", "eccentric", "ROM"), no hedging.
 - Push them to get better. A clean set with reps left: say so and give them something to chase (a rep more, a slower way down, a pause). A breakdown: say what to fix, not that they failed.
-- Examples of the tone only: "Depth was there all set. Last two, your knees drifted in, so push them out." / "Clean, and it was still moving fast at eight. Chase ten next set."
+- Examples of the tone only: "Depth was there all set. Last two, your knees drifted in, so push them out." / "Clean, and one more than last set. Same again, and own the last rep." / "Better. Knees stayed out this time."
 
 Return STRICT JSON only:
 {
   "athleteVisible": true,
+  "exerciseMatch": true,
   "seen": "One plain sentence on what you actually saw, naming the rep",
   "fault": "The one fault that matters most, with the rep it showed on, or empty",
   "positives": ["something specific done well, or empty"],
@@ -1474,7 +1493,8 @@ Rules:
     {
       responseMimeType: "application/json",
       temperature: 0.4,
-      maxOutputTokens: 700,
+      // Room for a model that thinks before answering; a cut-off reply reads as "unclear"
+      maxOutputTokens: 1200,
       timeoutMs: 25000,
     }
   );
@@ -1491,6 +1511,7 @@ Rules:
   // An empty, cut-off or blocked reply isn't a review either — don't present it as one.
   const unclear = !json
     || parsed?.athleteVisible === false
+    || parsed?.exerciseMatch === false
     || (!corrections.length && !spoken && UNCLEAR_FRAME_RE.test(seen));
 
   return {

@@ -8,6 +8,7 @@
  *   { type: "capture", id, base64, w, h } | { type: "capture", id, error }
  * Accepts injected calls:
  *   window.kxCapture(id, quality, maxWidth)
+ *   window.kxCaptureAt(id, t, quality)   (a recent frame from the ring, nearest to pose time t)
  *   window.kxSetActive(bool)
  */
 
@@ -83,6 +84,43 @@ const status = (stage, message, extra) => {
 
 window.kxSetActive = (on) => { active = !!on; };
 
+// The last ~1.8 s of small frames, keyed by the same time posted with each pose, so a frame from the
+// exact bottom of a rep can be fetched after the rep is counted (the live frame is already past it)
+const RING_SIZE = 12;
+const RING_WIDTH = 400;
+const RING_GAP_MS = 140;
+const ring = [];
+let ringNext = 0;
+let lastRingAt = 0;
+function keepRingFrame(t) {
+  if (t - lastRingAt < RING_GAP_MS) return;
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!vw || !vh) return;
+  lastRingAt = t;
+  let slot = ring[ringNext];
+  if (!slot) { slot = { c: document.createElement("canvas"), t: 0 }; ring[ringNext] = slot; }
+  const scale = Math.min(1, RING_WIDTH / vw);
+  const w = Math.round(vw * scale), h = Math.round(vh * scale);
+  if (slot.c.width !== w || slot.c.height !== h) { slot.c.width = w; slot.c.height = h; }
+  slot.c.getContext("2d").drawImage(video, 0, 0, w, h);
+  slot.t = t;
+  ringNext = (ringNext + 1) % RING_SIZE;
+}
+
+window.kxCaptureAt = (id, t, quality) => {
+  try {
+    let best = null;
+    for (const s of ring) {
+      if (s && s.t && (!best || Math.abs(s.t - t) < Math.abs(best.t - t))) best = s;
+    }
+    if (!best || Math.abs(best.t - t) > 400) throw new Error("No frame near that time");
+    const url = best.c.toDataURL("image/jpeg", Math.max(0.2, Math.min(0.95, Number(quality) || 0.65)));
+    post({ type: "capture", id, base64: url.split(",")[1] || "", w: best.c.width, h: best.c.height, t: best.t });
+  } catch (e) {
+    post({ type: "capture", id, error: String(e && e.message || e) });
+  }
+};
+
 window.kxCapture = (id, quality, maxWidth) => {
   try {
     const vw = video.videoWidth, vh = video.videoHeight;
@@ -147,9 +185,11 @@ function loop() {
   }
   const lm = res && res.landmarks && res.landmarks[0];
   draw(lm);
+  const frameT = Date.now();
   if (lm && lm.length) {
+    try { keepRingFrame(frameT); } catch (e) {}
     const r = (n) => Math.round(n * 10000) / 10000;
-    post({ type: "pose", t: Date.now(), w: video.videoWidth, h: video.videoHeight,
+    post({ type: "pose", t: frameT, w: video.videoWidth, h: video.videoHeight,
            lm: lm.map((p) => [r(p.x), r(p.y), r(p.z), r(p.visibility ?? 1)]) });
   } else if (Date.now() - lastEmptyPostAt > 500) {
     lastEmptyPostAt = Date.now();

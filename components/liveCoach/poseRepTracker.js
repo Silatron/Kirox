@@ -134,10 +134,11 @@ export function jointAngle(landmarks, joint, aspect = 1) {
     if (ang != null) reads.push({ angle: ang, visibility: vis });
   }
   if (!reads.length) return null;
-  if (reads.length === 2 && Math.min(reads[0].visibility, reads[1].visibility) >= 0.7) {
-    return { angle: (reads[0].angle + reads[1].angle) / 2, visibility: Math.min(reads[0].visibility, reads[1].visibility) };
-  }
-  return reads.sort((x, y) => y.visibility - x.visibility)[0];
+  // Weighted by visibility, so the angle doesn't jump 15-20° when the far side's visibility
+  // crosses a threshold (at 45° that jump read as movement and held the set open)
+  const w = reads.map((r) => Math.max(0.001, Math.min(1, (r.visibility - MIN_VISIBILITY) / 0.35)) ** 2);
+  const sw = w.reduce((a, b) => a + b, 0);
+  return { angle: reads.reduce((a, r, i) => a + r.angle * w[i], 0) / sw, visibility: Math.max(...reads.map((r) => r.visibility)) };
 }
 
 /** Each side's angle on its own: [{ side: 0|1, angle, visibility }]. */
@@ -258,7 +259,9 @@ function updateCycle(c, value, t) {
     c.extreme = v;
     c.extremeAt = t;
     c.backBest = null;
+    c.progressAt = t;
   } else if (c.backBest == null || c.dir * (v - c.backBest) < 0) {
+    c.progressAt = t;
     // Furthest back toward the start since the turnaround
     c.backBest = v;
   }
@@ -385,8 +388,11 @@ export function updatePoseRepTracker(tracker, landmarks, meta = {}) {
   let mainKey = null;
 
   const countRep = (rep, joint, angle) => {
-    const best = tracker.reps.reduce((m, r) => Math.max(m, r.rom), 0);
-    rep.partial = tracker.reps.length >= 1 && rep.rom < Math.max(best, rep.rom) * PARTIAL_ROM_RATIO;
+    // One-sided and alternating lifts: compare like with like (every other rep is the same leg forward)
+    const n = tracker.reps.length;
+    const peers = tracker.sides ? tracker.reps.filter((r, i) => (n - i) % 2 === 0) : tracker.reps;
+    const best = peers.reduce((m, r) => Math.max(m, r.rom), 0);
+    rep.partial = peers.length >= 1 && rep.rom < Math.max(best, rep.rom) * PARTIAL_ROM_RATIO;
     tracker.repCount += 1;
     tracker.lastRepAt = t;
     tracker.reps.push(rep);
@@ -454,7 +460,9 @@ export function getPoseActivity(tracker, t = Date.now()) {
   if (!tracker) return "absent";
   if (!tracker.lastSeenAt || t - tracker.lastSeenAt > ABSENT_AFTER_MS) return "absent";
   const cycles = Object.values(tracker.cycles || {});
-  const moving = cycles.some((c) => c.state === "away");
+  // Mid-rep only while the rep is still going somewhere; one stray angle jump after the set
+  // used to hold it open until the 12 s timeout, so the rest timer started late
+  const moving = cycles.some((c) => c.state === "away" && t - (c.progressAt || c.extremeAt || 0) < 4000);
   if (moving && tracker.repCount > 0) return "exercising";
   if (tracker.lastRepAt && t - tracker.lastRepAt < restAfterMsFor(tracker)) return "exercising";
   return "resting";

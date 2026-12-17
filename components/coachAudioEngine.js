@@ -99,7 +99,8 @@ export async function speakInSetCue(text, priority = "cue") {
   await speakCoach(text, {
     rate: Math.max(0.95, settings?.voiceRate ?? 0.9),
     priority,
-    protectMs: priority === "safety" ? 3500 : 0,
+    // A cue ("Get to six, then keep going") isn't cut off by the next rep's count on fast lifts
+    protectMs: priority === "safety" ? 3500 : priority === "cue" ? 1800 : 0,
   });
 }
 
@@ -126,10 +127,9 @@ export async function speakRestStarted(seconds, cue = "", lead = "", nextSet = "
   // nextSet = adjusted load for the next set ("Next set 65 kilos.")
   if (nextSet) text += ` ${truncate(nextSet, 80)}`;
 
-  if (cue && settings?.mode === "full_coach") {
-    const shortCue = truncate(cue, 90).replace(/[.!?]+$/, "");
-    text += ` Next set: ${shortCue}.`;
-  }
+  // The next set's cue isn't added here: the form debrief gives it a few seconds later, and "Ready"
+  // repeats it once. Saying it here too meant the same cue up to four times per rest.
+  void cue;
 
   // The full read-out (set summary, rest, next weight) — don't cut it short, and let it finish
   await speakCoach(text, {
@@ -156,15 +156,17 @@ export async function speakFormCue(cue = "") {
   });
 }
 
-export async function speakRestReady(cue = "") {
+export async function speakRestReady(cue = "", options = {}) {
   const settings = await loadCoachAudioSettings().catch(() => null);
   if (!shouldSpeakForEvent(settings, "rest_ready")) return;
 
-  let text = "Ready.";
+  // options.text replaces "Ready." (the next exercise after the last set, or "Ready. Last set.")
+  let text = options.text ? `${truncate(options.text, 140).replace(/[.!?]+$/, "")}.` : "Ready.";
   // A short focus cue ("Knees out") is what a coach says as you walk back to the bar; a longer one
-  // was already said during the rest, so only Full coach repeats that
+  // was already said during the rest, so only Full coach repeats that. "Rest alerts" stays rest only.
+  const coaching = settings?.mode === "full_coach" || settings?.mode === "listen_now";
   const short = String(cue || "").trim().length <= 40;
-  if (cue && (short || settings?.mode === "full_coach")) {
+  if (cue && coaching && (short || settings?.mode === "full_coach")) {
     const shortCue = truncate(cue, 90).replace(/[.!?]+$/, "");
     text += ` ${shortCue}.`;
   }
@@ -172,6 +174,17 @@ export async function speakRestReady(cue = "") {
   await speakCoach(text, {
     rate: settings?.voiceRate ?? 0.9,
     pitch: settings?.voicePitch ?? 1.0,
+  });
+}
+
+/** "Ten seconds." near the end of a rest, with the cue in coaching modes. */
+export async function speakRestWarning(text = "Ten seconds.") {
+  const settings = await loadCoachAudioSettings().catch(() => null);
+  if (!shouldSpeakForEvent(settings, "rest_ready")) return;
+  await speakCoach(text, {
+    rate: settings?.voiceRate ?? 0.9,
+    pitch: settings?.voicePitch ?? 1.0,
+    queue: true,
   });
 }
 

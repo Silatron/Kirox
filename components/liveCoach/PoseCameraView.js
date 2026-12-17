@@ -14,6 +14,7 @@
  *
  * Ref (same shape the monitor already uses):
  *   takePictureAsync({ quality, maxWidth }) → { base64, width, height }
+ *   captureAtAsync({ t, quality }) → { base64, width, height, t }  (recent frame nearest pose time t)
  */
 
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
@@ -21,6 +22,7 @@ import { WebView } from "react-native-webview";
 import { buildPoseCameraHtml } from "./poseCameraHtml";
 
 const CAPTURE_TIMEOUT_MS = 6000;
+const RING_CAPTURE_TIMEOUT_MS = 1500;
 
 const PoseCameraView = forwardRef(function PoseCameraView(
   {
@@ -90,6 +92,23 @@ const PoseCameraView = forwardRef(function PoseCameraView(
           `window.kxCapture && window.kxCapture(${id}, ${Number(quality) || 0.6}, ${Number(maxWidth) || 960}); true;`
         );
       }),
+    // A frame from the last ~1.8 s, nearest to pose time t (the `t` passed to onPose)
+    captureAtAsync: ({ t, quality = 0.65 } = {}) =>
+      new Promise((resolve, reject) => {
+        if (!webRef.current || !readyRef.current || !Number.isFinite(Number(t))) {
+          reject(new Error("Camera not ready."));
+          return;
+        }
+        const id = nextIdRef.current++;
+        const timer = setTimeout(() => {
+          delete pendingRef.current[id];
+          reject(new Error("Camera capture timed out."));
+        }, RING_CAPTURE_TIMEOUT_MS);
+        pendingRef.current[id] = { resolve, reject, timer };
+        webRef.current.injectJavaScript(
+          `window.kxCaptureAt && window.kxCaptureAt(${id}, ${Number(t)}, ${Number(quality) || 0.65}); true;`
+        );
+      }),
   }), []);
 
   const handleMessage = useCallback((event) => {
@@ -115,7 +134,7 @@ const PoseCameraView = forwardRef(function PoseCameraView(
       clearTimeout(pending.timer);
       delete pendingRef.current[msg.id];
       if (msg.error || !msg.base64) pending.reject(new Error(msg.error || "No image returned from camera."));
-      else pending.resolve({ base64: msg.base64, width: msg.w, height: msg.h });
+      else pending.resolve({ base64: msg.base64, width: msg.w, height: msg.h, t: msg.t });
       return;
     }
 

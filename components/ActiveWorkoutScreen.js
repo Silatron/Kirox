@@ -55,6 +55,7 @@ import {
   processPoseLandmarks,
   resetRepCounter,
 } from "./liveCoach/repCounterEngine";
+import { isUnilateralExercise } from "./liveCoach/poseRepTracker";
 import {
   findLastSessionWeight,
   findMemoryWeight,
@@ -77,9 +78,9 @@ import {
 
 import Svg, { Circle, Line, Rect } from "react-native-svg";
 import { loadCoachAudioSettings, saveCoachAudioSettings } from "./coachAudioStore";
-import { speakInSetCue, speakRestStarted, speakRestReady, speakListenNow, speakFormCue, stopCoachSpeech } from "./coachAudioEngine";
+import { speakInSetCue, speakRestStarted, speakRestReady, speakRestWarning, speakListenNow, speakFormCue, stopCoachSpeech } from "./coachAudioEngine";
 import { createLiveSetCoach, isEccentricFirst, onLiveRep, summariseLiveSet, planNextSetLoad, adaptRemainingSets } from "../lib/liveSetCoach";
-import { createFormFrameBuffer, resetFormFrames, pruneFormFrames, addFormFrame, pickFormFrames, describeFrame, describeMeasuredSet, needsSideOnCamera } from "../lib/formFrames";
+import { createFormFrameBuffer, resetFormFrames, pruneFormFrames, addFormFrame, pickFormFrames, describeFrame, describeMeasuredSet, keepCountedRepFrames, needsSideOnCamera } from "../lib/formFrames";
 import { loadGymMonitorSettings, saveGymMonitorSettings, loadGymMonitorState, saveGymMonitorState, clearGymMonitorState } from "./gymMonitorStore";
 import GymMonitorPanel from "./GymMonitorPanel";
 import { reolinkSnap, reolinkLogin } from "../lib/reolinkClient";
@@ -618,6 +619,31 @@ function getSnapshotSets(snapshot) {
   const completed = sets.filter((_, idx) => !!doneMap[idx]);
   const source = completed.length ? completed : sets;
   return source.map((setLike, idx) => normaliseSet(setLike, idx));
+}
+
+function numberOf(v) {
+  const n = parseFloat(String(v ?? "").replace(/[^0-9.]/g, ""));
+  return Number.isFinite(n) ? n : 0;
+}
+
+/** "Last time: 100 kilos for 8, 7 and 6." from the last session's logged sets at its top weight. */
+function lastTimeLine(snapshot) {
+  const raw = Array.isArray(snapshot?.lastSession?.sets) ? snapshot.lastSession.sets : [];
+  const done = snapshot?.lastSession?.done || {};
+  const sets = raw
+    .filter((_, i) => !!done[i])
+    .map((x) => ({ w: numberOf(x?.completedWeight || x?.weight), r: Math.round(numberOf(x?.completedReps || x?.reps)) }))
+    .filter((x) => x.r > 0);
+  if (!sets.length) return "";
+  const top = Math.max(...sets.map((x) => x.w));
+  const reps = sets.filter((x) => x.w === top).map((x) => x.r).slice(0, 4);
+  const list = reps.length > 1 ? `${reps.slice(0, -1).join(", ")} and ${reps[reps.length - 1]}` : `${reps[0]}`;
+  return top > 0 ? `Last time: ${top} kilos for ${list}.` : `Last time: ${list} reps.`;
+}
+
+/** Bodyweight lifts and holds have no weight to ask about. */
+function isBodyweightOrHold(name = "") {
+  return /\b(planks?|holds?|wall sits?|carry|carries|farmer|hangs?|push.?ups?|press.?ups?|pull.?ups?|chin.?ups?|dips?|air squats?|bodyweight|burpees?|sit.?ups?|crunch(es)?|mountain climbers?|jumping jacks?|bird dogs?|dead bugs?|hollow|superman)\b/i.test(String(name || ""));
 }
 
 function buildExerciseSummary(snapshot, goal = "Build muscle") {
@@ -1961,9 +1987,18 @@ export default function ActiveWorkoutScreen({ onExit }) {
   const coachTimeoutsRef = useRef([]);
   const markSetBusyRef = useRef(new Set());
   const loadRaisedRef = useRef(new Set());
+  // Exercises already offered "Add 2.5 kg" this session (offered once, not every set)
+  const loadOfferedRef = useRef(new Set());
+  // What "Ready" says when this rest ends: the next exercise after a last set, or "Last set"
+  const restReadyPlanRef = useRef(null);
+  // Lifts with a form safety flag this session: no weight increases
+  const safetyHoldRef = useRef(new Set());
   // Frames grabbed during the set for the form check, and the set they were handed off from
   const formFramesRef = useRef(createFormFrameBuffer());
-  const formFrameBusyRef = useRef(false);
+  const formFrameBusyRef = useRef(0);
+  const pendingTopFrameRef = useRef(null);
+  const unclearStreakRef = useRef(0);
+  const saidPlacementRef = useRef(false);
   const formFrameRepRef = useRef(0);
   const setFramesRef = useRef(null);       // { exerciseId, frames, reps, joint, at }
   const sideOnHintRef = useRef(new Set()); // exercises the "film side-on" hint was spoken for
@@ -2026,7 +2061,8 @@ export default function ActiveWorkoutScreen({ onExit }) {
         group: exercise.group || "",
         corrections: feedback?.corrections || [],
         overall: feedback?.overall || feedback?.feedback || "",
-        nextSetCue: feedback?.nextSetCue || feedback?.formCue || "",
+        // A clean set's "chase ten" is a target, not a fault: only a correction's cue counts as an issue
+        nextSetCue: (feedback?.corrections || []).filter(Boolean).length ? (feedback?.nextSetCue || feedback?.formCue || "") : "",
       });
       persistSessionFaults(nextFaults);
       return nextFaults[exercise.id] || nextFaults[String(exercise.name || "").toLowerCase()] || { recentIssues: [], faultCounts: {} };
@@ -2397,6 +2433,15 @@ export default function ActiveWorkoutScreen({ onExit }) {
   gymMonitorStateRef.current = gymMonitorState;
   const techniqueReviewsRef = useRef({});
   techniqueReviewsRef.current = techniqueReviews;
+  const lastSpokenWarnKeyRef = useRef("");
+  // "Ten seconds" before the rest ends, so you're at the bar when it says go
+  useEffect(() => {
+    if (restRemaining !== 10 || !activeRestExerciseId || !(restTotal >= 40)) return;
+    const warnKey = `${activeRestExerciseId}_${restToken}`;
+    if (!soundEnabled || lastSpokenWarnKeyRef.current === warnKey) return;
+    lastSpokenWarnKeyRef.current = warnKey;
+    speakRestWarning("Ten seconds.").catch(() => {});
+  }, [restRemaining, activeRestExerciseId, soundEnabled, restToken, restTotal]);
   useEffect(() => {
     if (restRemaining <= 0 && activeRestExerciseId) {
       const readyKey = `${activeRestExerciseId}_${restToken}`;
@@ -2405,7 +2450,11 @@ export default function ActiveWorkoutScreen({ onExit }) {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
         // The coach's own focus cue from watching that set ("Knees out"), not a stock cue for the lift
         const review = techniqueReviewsRef.current?.[activeRestExerciseId];
-        speakRestReady(review?.nextSetCue || "").catch(() => {});
+        const plan = restReadyPlanRef.current?.exerciseId === activeRestExerciseId ? restReadyPlanRef.current : null;
+        restReadyPlanRef.current = null;
+        // After the last set, "Ready" is about the next exercise, so the old lift's cue isn't added
+        const nextLift = plan && !/^Ready/.test(plan.text);
+        speakRestReady(nextLift ? "" : review?.nextSetCue || "", { text: plan?.text || "" }).catch(() => {});
       }
       const t = setTimeout(() => {
         setActiveRestExerciseId("");
@@ -2726,6 +2775,12 @@ export default function ActiveWorkoutScreen({ onExit }) {
 
       // Adapt the rest of this exercise to how that set went — no tap needed when training hands-free
       let nextSetLine = "";
+      const setsDoneNow = Object.keys(nextDoneMap).filter((k) => nextDoneMap[k]).length;
+      const isLastSet = setsDoneNow >= sets.length;
+      const exOrder = activeRef.current?.session?.exercises || active?.session?.exercises || [];
+      const exPos = exOrder.findIndex((ex) => ex.id === exercise.id);
+      const followingExercise = isLastSet && exPos >= 0 ? exOrder[exPos + 1] || null : null;
+      let prLine = "";
       try {
         const loggedSet = sets[setIndex] || {};
         const live = liveSetResultRef.current;
@@ -2735,9 +2790,16 @@ export default function ActiveWorkoutScreen({ onExit }) {
           loggedWeight,
           loggedReps: loggedSet.completedReps || loggedSet.reps,
           targetReps: loggedSet.plannedReps || exercise.sets?.[setIndex]?.reps || "",
-          rpe: camRpe || (Number(loggedSet.rpe) > 0 ? Number(loggedSet.rpe) : null),
+          // What the lifter typed beats the camera's guess
+          rpe: (Number(loggedSet.rpe) > 0 ? Number(loggedSet.rpe) : null) || camRpe,
           coachAction: coachResult?.action || null,
+          exerciseName: exercise.name || "",
         });
+        // A form safety flag on this lift holds the weight for the rest of the session
+        if (safetyHoldRef.current.has(exercise.id)) {
+          if (loadPlan.deltaKg > 0) loadPlan.deltaKg = 0;
+          loadPlan.suggestKg = 0;
+        }
         // At most one automatic increase per exercise per session: a camera effort read can call a hard
         // set easy, and raising after every set lets the weight creep up set after set
         if (loadPlan.deltaKg > 0) {
@@ -2758,11 +2820,23 @@ export default function ActiveWorkoutScreen({ onExit }) {
         if (adapted.nextWeight != null && loadPlan.deltaKg !== 0) {
           nextSetLine = `Next set ${adapted.nextWeight} kilos, ${loadPlan.reason}.`;
         }
-        // Bar speed says it was easy, but that's an estimate: offer the increase, don't make it
+        // Bar speed says it was easy, but that's an estimate: offer the increase, don't make it.
+        // Once per exercise, and not after the last set (there's no next set to put it on).
         setLoadOffer(null);
-        if (loadPlan.suggestKg > 0 && !loadRaisedRef.current.has(exercise.id)) {
+        if (loadPlan.suggestKg > 0 && !isLastSet && !loadRaisedRef.current.has(exercise.id) && !loadOfferedRef.current.has(exercise.id)) {
+          loadOfferedRef.current.add(exercise.id);
           setLoadOffer({ exerciseId: exercise.id, setIndex, deltaKg: loadPlan.suggestKg, loggedWeight });
-          nextSetLine = `It was still moving fast. If it felt easy, add ${loadPlan.suggestKg} kilos on the rest screen.`;
+          nextSetLine = `Want more? Tap Add for ${loadPlan.suggestKg} kilos, or I'll keep it at ${numberOf(loggedWeight)}.`;
+        }
+        // A best at this weight, or a heavier weight than ever, is worth saying
+        const pb = snapshot?.personalBest || {};
+        const lw = numberOf(loggedWeight);
+        const lr = Math.round(numberOf(loggedSet.completedReps || loggedSet.reps));
+        const pbW = numberOf(pb.bestWeight);
+        const pbR = numberOf(pb.bestRepsAtBestWeight);
+        if (lw > 0 && lr > 0 && pbW > 0) {
+          if (lw > pbW) prLine = `That's the heaviest you've done this. ${lw} kilos.`;
+          else if (lw === pbW && pbR > 0 && lr > pbR) prLine = `That's a PR. ${lr} at ${lw}, ${lr - pbR === 1 ? "one more than ever" : "your best yet"}.`;
         }
       } catch (e) {
         console.log("adaptRemainingSets failed", e);
@@ -2842,7 +2916,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
         ? `${engineApply.weight}kg`
         : "";
       const repsBit = engineApply.reps
-        ? `${engineApply.reps} reps`
+        ? `${engineApply.reps} rep${engineApply.reps === 1 ? "" : "s"}`
         : "";
       const liveLine = [weightBit, repsBit].filter(Boolean).join(" × ")
         || (engineApply.applied ? "set logged" : "");
@@ -2869,19 +2943,55 @@ export default function ActiveWorkoutScreen({ onExit }) {
         const lead = live?.summary && live.exerciseId === exercise.id && Date.now() - live.at < 120000
           ? live.summary
           : (repsBit ? `${repsBit}${weightBit ? ` at ${engineApply.weight} kilos` : ""} logged.` : "");
-        // The cue slot is for the next set's cue, not the "N reps logged" line
-        speakRestStarted(rest, _gmCue || "", lead, nextSetLine).catch(() => {});
+        let after = [prLine, nextSetLine].filter(Boolean).join(" ");
+        if (isLastSet) {
+          // A coach closes the exercise and says what's next, with the weight and where to film it
+          const exName = String(exercise.name || "That").trim();
+          if (followingExercise) {
+            const nxSets = getDisplaySets(activeRef.current || active, followingExercise);
+            const first = nxSets[0] || {};
+            const nw = numberOf(first.weight);
+            const nr = String(first.reps || "").trim();
+            const nxSnap = snapshots[cleanText(followingExercise?.name).toLowerCase()] || null;
+            const sideOn = needsSideOnCamera(followingExercise.name) && gymMonitorSettings?.cameraSource !== "ip_camera";
+            if (sideOn) sideOnHintRef.current.add(followingExercise.id);
+            after = [
+              prLine,
+              `That's ${exName} done.`,
+              `Next up, ${followingExercise.name}${nxSets.length && nr ? `, ${nxSets.length} sets of ${nr}` : ""}${nw > 0 ? ` at ${nw} kilos` : ""}.`,
+              lastTimeLine(nxSnap),
+              sideOn ? "Turn the phone side-on for this one." : "",
+            ].filter(Boolean).join(" ");
+            restReadyPlanRef.current = {
+              exerciseId: exercise.id,
+              text: `${followingExercise.name}${nw > 0 ? `. ${nw} kilos` : ""}${nr ? `, ${nr} reps` : ""}. Go when you're ready`,
+            };
+          } else {
+            after = [prLine, `That's ${exName} done, and that's the last exercise.`].filter(Boolean).join(" ");
+            restReadyPlanRef.current = null;
+          }
+        } else {
+          restReadyPlanRef.current = setsDoneNow === sets.length - 1
+            ? { exerciseId: exercise.id, text: "Ready. Last set" }
+            : null;
+        }
+        // The next set's cue comes from the form debrief a moment later, not here
+        speakRestStarted(rest, "", lead, after).catch(() => {});
       }
 
       // Gym Monitor: auto-capture form snapshot when set is logged (captureAndAnalyze checks the
       // right camera itself — cameraReady is the phone camera only, so Reolink sets were skipped)
       if (gymMonitorSettings?.enabled) {
+        // No photo to wait for any more (the frames were taken during the set): start straight away
         coachTimeoutsRef.current.push(setTimeout(() => {
           if (finishingRef.current) return;
           captureAndAnalyze(exercise, sets, nextDoneMap, {
             completedReps: engineApply.applied ? engineApply.reps : undefined,
+            setIndex,
+            isLastSet,
+            loadDecision: nextSetLine,
           });
-        }, 800));
+        }, 0));
       }
 
       // Reset engine for the next set of this lift
@@ -2893,7 +3003,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
       }
 
       // If weight is still unknown after cascade, nudge once via rest speech
-      if (!engineApply.weight && gymMonitorSettings?.enabled) {
+      if (!engineApply.weight && gymMonitorSettings?.enabled && !isBodyweightOrHold(exercise.name)) {
         const setAfter = (engineApply.sets || sets)?.[setIndex];
         const hasW = parseFloat(String(setAfter?.completedWeight || setAfter?.weight || "").replace(/[^0-9.]/g, "")) > 0;
         if (!hasW) {
@@ -2902,7 +3012,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
             // Queued: waits for the rest read-out to finish instead of cutting it off
             speakListenNow({
               exerciseName: exercise.name || "",
-              lastSetText: engineApply.reps ? `${engineApply.reps} reps` : "",
+              lastSetText: engineApply.reps ? `${engineApply.reps} rep${engineApply.reps === 1 ? "" : "s"}` : "",
               cue: "What weight was that? Enter kilograms on the set.",
               restRemaining: rest,
               queue: true,
@@ -3690,14 +3800,23 @@ export default function ActiveWorkoutScreen({ onExit }) {
   };
 
   // ── Form frames — grabbed during the set, judged after it ──────────────────
-  // Phone camera with body tracking: one small frame at the bottom of each rep (and lockout once).
-  const captureSetFrame = (exercise, rep, position) => {
-    if (formFrameBusyRef.current || !exercise?.id) return;
+  // Phone camera with body tracking: the frame from the far end of each rep (fetched from the camera's
+  // short history once the rep is counted, so it's the real bottom), and the start position once.
+  const captureSetFrame = (exercise, rep, position, info = {}) => {
+    if (!exercise?.id) return;
     if (gymMonitorSettings?.cameraSource === "ip_camera") return;
     const cam = cameraRef.current;
-    if (!cam?.takePictureAsync || !cameraReady) return;
-    formFrameBusyRef.current = true;
-    cam.takePictureAsync({ quality: 0.6, maxWidth: 640 })
+    if (!cam || !cameraReady) return;
+    if (formFrameBusyRef.current >= 2) return;
+    const atT = Number(info.t);
+    const grab = Number.isFinite(atT) && cam.captureAtAsync
+      ? cam.captureAtAsync({ t: atT, quality: 0.65 })
+      : cam.takePictureAsync
+        ? cam.takePictureAsync({ quality: 0.6, maxWidth: 480 })
+        : null;
+    if (!grab) return;
+    formFrameBusyRef.current += 1;
+    grab
       .then((photo) => {
         if (!photo?.base64 || currentExerciseRef.current?.id !== exercise.id) return;
         addFormFrame(formFramesRef.current, {
@@ -3706,11 +3825,24 @@ export default function ActiveWorkoutScreen({ onExit }) {
           rep,
           position,
           exerciseId: exercise.id,
+          joint: info.joint || "",
+          angle: Number.isFinite(info.angle) ? info.angle : null,
+          eccentricFirst: isEccentricFirst(exercise.name || ""),
           at: Date.now(),
         });
       })
       .catch(() => {})
-      .finally(() => { formFrameBusyRef.current = false; });
+      .finally(() => { formFrameBusyRef.current = Math.max(0, formFrameBusyRef.current - 1); });
+  };
+
+  // The far end of a counted rep: its turnaround moment, one frame earlier for the smoothing lag
+  const captureRepFrame = (exercise, repNo, rep) => {
+    if (!gymMonitorSettings?.enabled || !rep || !Number.isFinite(rep.at)) return;
+    captureSetFrame(exercise, repNo, "end", {
+      t: rep.at - (rep.backMs || 0) - 60,
+      joint: rep.joint,
+      angle: rep.turnAngle,
+    });
   };
 
   // When a set is logged: take its frames and what body tracking measured, before the counter resets
@@ -3719,6 +3851,8 @@ export default function ActiveWorkoutScreen({ onExit }) {
     const poseReps = (repCounterRef.current?.pose?.reps || []).map((r) => ({
       rom: r.rom, outMs: r.outMs, backMs: r.backMs, partial: !!r.partial, side: r.side,
     }));
+    // Frames from reps that didn't count (setup, a fidget, putting the weights down) aren't shown
+    if (poseReps.length) keepCountedRepFrames(formFramesRef.current, poseReps.length);
     setFramesRef.current = {
       exerciseId: exercise.id,
       frames: pickFormFrames(formFramesRef.current, { exerciseId: exercise.id }),
@@ -3728,6 +3862,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
     };
     resetFormFrames(formFramesRef.current);
     formFrameRepRef.current = 0;
+    pendingTopFrameRef.current = null;
   };
 
   const takeSetFrames = (exercise) => {
@@ -3953,7 +4088,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
             speakRestStarted(
               restSec,
               "",
-              engineReps > 0 ? `${engineReps} reps counted, but there's no open set to log them on.` : "",
+              engineReps > 0 ? `${engineReps} rep${engineReps === 1 ? "" : "s"} counted, but there's no open set to log them on.` : "",
               "",
               { logged: false }
             ).catch(() => {});
@@ -4085,6 +4220,8 @@ export default function ActiveWorkoutScreen({ onExit }) {
       if (!p.seenSince) p.seenSince = t;
       if (!p.announced && t - p.seenSince >= PRESENCE_LOCK_MS && monitorPhaseRef.current !== "exercising") {
         p.announced = true;
+        // Walking back into view mid-rest: the rest timer is the cue, "start when you're ready" isn't
+        if (restEndsAtRef.current && restEndsAtRef.current > Date.now()) return;
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
         // Hinges only show side-on: from the front the hip angle barely moves and no reps count
         const ex = currentExerciseRef.current;
@@ -4141,7 +4278,7 @@ export default function ActiveWorkoutScreen({ onExit }) {
     speakRestStarted(
       restSec,
       "",
-      engineReps > 0 ? `${engineReps} reps counted, but there's no open set to log them on.` : "",
+      engineReps > 0 ? `${engineReps} rep${engineReps === 1 ? "" : "s"} counted, but there's no open set to log them on.` : "",
       "",
       { logged: false }
     ).catch(() => {});
@@ -4164,20 +4301,18 @@ export default function ActiveWorkoutScreen({ onExit }) {
     const r = processPoseLandmarks(counter, landmarks, { nowMs: t, aspect, group: ex.group || "" });
     const inSet = monitorPhaseRef.current === "exercising";
 
-    // Form frames: the bottom of each rep, and lockout once, so the form check sees the reps themselves
-    if (gymMonitorSettings?.enabled) {
-      if (r.movementPhase === "bottom" && formFrameRepRef.current !== r.repCount + 1) {
-        formFrameRepRef.current = r.repCount + 1;
-        captureSetFrame(ex, r.repCount + 1, "end");
-      } else if (r.repCounted && r.repCount === 2) {
-        captureSetFrame(ex, r.repCount, "top");
-      }
+    // Form frames: the start position once, the first time the lifter is back there after rep 2
+    const topWait = pendingTopFrameRef.current;
+    if (topWait && topWait.exerciseId === ex.id && r.movementPhase === "top" && gymMonitorSettings?.enabled) {
+      pendingTopFrameRef.current = null;
+      captureSetFrame(ex, topWait.rep, "top", { t, joint: topWait.joint, angle: topWait.angle });
     }
 
     // One rep on its own (sitting on the bench, a sip of water, picking up the phone) isn't a set:
     // hold it until a second rep follows, and drop it if the lifter settles or walks off first
     if (!inSet && r.repCounted && r.repCount < 2) {
       pendingFirstRepRef.current = r.rep || null;
+      captureRepFrame(ex, 1, r.rep);
       return;
     }
     if (!inSet && !r.repCounted && r.repCount > 0 && (r.activity === "resting" || r.activity === "absent")) {
@@ -4194,11 +4329,18 @@ export default function ActiveWorkoutScreen({ onExit }) {
     const held = pendingFirstRepRef.current;
     if (!inSet && r.repCounted && held && r.rep) {
       const romRatio = Math.min(held.rom, r.rep.rom) / Math.max(held.rom, r.rep.rom, 1);
-      if (romRatio < 0.65 || Math.abs((held.turnAngle ?? 0) - (r.rep.turnAngle ?? 0)) > 20) {
+      // Alternating lunges and split squats: the tracked knee bends less when the other leg is forward,
+      // so only a big range mismatch means a fidget there
+      const oneSided = isUnilateralExercise(ex.name || "");
+      const looksDifferent = oneSided
+        ? romRatio < 0.5
+        : romRatio < 0.65 || Math.abs((held.turnAngle ?? 0) - (r.rep.turnAngle ?? 0)) > 20;
+      if (looksDifferent) {
         dropFirstPoseRep(counter);
         pendingFirstRepRef.current = r.rep;
-        // The fidget's frames go too; this rep's own frame was taken a moment ago
-        pruneFormFrames(formFramesRef.current, 4000);
+        // The fidget's frames go; this rep becomes rep 1
+        resetFormFrames(formFramesRef.current);
+        captureRepFrame(ex, 1, r.rep);
         return;
       }
     }
@@ -4224,6 +4366,13 @@ export default function ActiveWorkoutScreen({ onExit }) {
         // Last set's cue from the form check, said once early in this set
         focusCue: techniqueReviews[ex.id]?.nextSetCue || "",
         history: setCoachHistoryRef.current[ex.id],
+        // Last open set of this exercise, and the most reps done today at this weight or more
+        lastSet: idx >= 0 && currSets.slice(idx + 1).every((_, j) => !!activeRef.current?.done?.[ex.id]?.[idx + 1 + j]),
+        bestReps: currSets.reduce((best, st, i) => {
+          if (i === idx || !activeRef.current?.done?.[ex.id]?.[i]) return best;
+          if (numberOf(st.completedWeight || st.weight) < numberOf(setLike.weight)) return best;
+          return Math.max(best, Math.round(numberOf(st.completedReps || st.reps)));
+        }, 0),
       });
       // Feed the held first rep so effort and tempo estimates include it
       if (pendingFirstRepRef.current) onLiveRep(liveSetCoachRef.current, pendingFirstRepRef.current, 1);
@@ -4233,6 +4382,10 @@ export default function ActiveWorkoutScreen({ onExit }) {
     if (r.repCounted) {
       setLiveMonitorReps(r.repCount);
       Haptics.selectionAsync().catch(() => {});
+      captureRepFrame(ex, r.repCount, r.rep);
+      if (r.repCount === 2 && r.rep) {
+        pendingTopFrameRef.current = { exerciseId: ex.id, rep: 2, joint: r.rep.joint, angle: r.rep.startAngle };
+      }
       // Coach the set as it happens: counts, range targets, depth, tempo, grinding reps
       if (liveSetCoachRef.current && r.rep) {
         const cue = onLiveRep(liveSetCoachRef.current, r.rep, r.repCount);
@@ -4284,6 +4437,11 @@ export default function ActiveWorkoutScreen({ onExit }) {
         || (engineReps > 0 ? engineReps : undefined)
         || lastSet.reps;
       const live = liveSetResultRef.current;
+      // Where this set sits, so the debrief can compare and doesn't push "next set" after the last one
+      const setNo = Number.isFinite(extras.setIndex) ? extras.setIndex + 1 : (isFinite(lastDoneIndex) ? lastDoneIndex + 1 : null);
+      const prevIdx = setNo ? setNo - 2 : -1;
+      const prevSet = prevIdx >= 0 && doneMap?.[prevIdx] ? sets[prevIdx] || null : null;
+      const prevReview = techniqueReviewsRef.current?.[exercise.id] || null;
       const measured = describeMeasuredSet({
         reps: handoff?.reps || [],
         joint: handoff?.joint || "",
@@ -4306,10 +4464,32 @@ export default function ActiveWorkoutScreen({ onExit }) {
           reps: lastSet.plannedReps || lastSet.reps,
           completedReps,
         },
+        setContext: {
+          setNo,
+          setsTotal: sets.length,
+          isLastSet: extras.isLastSet ?? (setNo != null && setNo >= sets.length),
+          previousSetReps: prevSet ? prevSet.completedReps || prevSet.reps : null,
+          previousSetWeight: prevSet ? prevSet.completedWeight || prevSet.weight : null,
+          loadDecision: extras.loadDecision || "",
+          previousDebrief: prevReview && !extras.manual
+            ? { say: prevReview.spoken || "", fault: prevReview.corrections?.[0] || "", nextSetCue: prevReview.nextSetCue || "" }
+            : null,
+        },
       });
 
-      // Nobody clearly doing a rep in view: say nothing, record nothing
-      if (feedback.unclear) return;
+      // Nobody clearly doing a rep in view: say nothing, record nothing. Twice in a row on the phone
+      // usually means the camera can't see the lifter properly: say so once.
+      if (feedback.unclear) {
+        if (!extras.manual && !isIpCam) {
+          unclearStreakRef.current += 1;
+          if (unclearStreakRef.current >= 2 && !saidPlacementRef.current && monitorPhaseRef.current !== "exercising") {
+            saidPlacementRef.current = true;
+            speakFormCue("I couldn't see those reps well enough to judge form. Put the phone 2 to 3 metres away with your whole body in shot").catch(() => {});
+          }
+        }
+        return;
+      }
+      unclearStreakRef.current = 0;
 
       const nextFaults = recordFeedbackFaults(exercise, feedback);
       const policyAfter = getPolicyForExercise(exercise, nextFaults);
@@ -4333,12 +4513,34 @@ export default function ActiveWorkoutScreen({ onExit }) {
         if (s) setGymMonitorState((prev) => ({ ...(prev || {}), ..._state }));
       }).catch(() => {});
 
-      // A slow reply can land after the next set has started or the lifter moved on: don't talk over it
-      const stillResting = monitorPhaseRef.current !== "exercising"
-        && (!currentExerciseRef.current || currentExerciseRef.current.id === exercise.id);
+      // A fault or a safety flag means the set didn't look easy: take back any "add weight" offer.
+      // A safety flag also holds the weight on this lift for the rest of the session.
+      if (enriched.safetyFlag || (enriched.corrections || []).filter(Boolean).length) {
+        setLoadOffer((prev) => (prev?.exerciseId === exercise.id ? null : prev));
+      }
+      if (enriched.safetyFlag) safetyHoldRef.current.add(exercise.id);
+
+      // Remembered for next session's form focus
+      rememberTrainerEvent({
+        type: "set_observation",
+        workoutTitle: activeRef.current?.title || activeRef.current?.session?.label || "",
+        exerciseName: exercise.name,
+        setIndex: setNo ? setNo - 1 : 0,
+        weight: lastSet.completedWeight || lastSet.weight,
+        reps: completedReps,
+        formScore: enriched.score || 0,
+        cue: (enriched.corrections || []).filter(Boolean).length ? enriched.nextSetCue || "" : "",
+        correction: enriched.corrections?.[0] || "",
+        source: "live_form_check",
+      }).catch(() => {});
+
+      // A slow reply can land after the next set has started: don't talk over it. (After the last set
+      // the screen has already moved to the next exercise, and that set's debrief still matters.)
+      const stillResting = monitorPhaseRef.current !== "exercising";
       const debrief = enriched.spoken || _cue;
       if (debrief && gymMonitorSettings?.enabled && !finishingRef.current && stillResting) {
-        speakFormCue(debrief).catch(() => {});
+        if (enriched.safetyFlag) speakInSetCue(`${String(debrief).replace(/[.!?]+$/, "")}. Hold the weight there for now.`, "safety").catch(() => {});
+        else speakFormCue(debrief).catch(() => {});
       }
     } catch (e) {
       // Silent fail — camera may not be ready or frame was unusable

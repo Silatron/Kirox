@@ -53,12 +53,14 @@ function confidenceScore(value = "medium") {
 export function suggestMinRepMs(exerciseName = "") {
   const n = cleanText(exerciseName);
   if (!n) return 1000;
-  if (/\b(deadlift|rdl|good morning|hip hinge)\b/.test(n)) return 1600;
-  if (/\b(squat|leg press|lunge|split squat|step.?up)\b/.test(n)) return 1400;
-  if (/\b(bench|press|ohp|overhead|shoulder press|military)\b/.test(n)) return 1200;
-  if (/\b(row|pull.?up|chin.?up|pulldown|lat)\b/.test(n)) return 1100;
-  if (/\b(curl|extension|raise|fly|kickback|pushdown)\b/.test(n)) return 800;
-  if (/\b(calf|shrug|wrist)\b/.test(n)) return 700;
+  // Plurals too ("Back Squats", "Deadlifts", "Pull-ups", "Bicep Curls")
+  const P = "(?:e?s)?\\b";
+  if (new RegExp(`\\b(deadlift|rdl|good morning|hip hinge)${P}`).test(n)) return 1600;
+  if (new RegExp(`\\b(squat|leg press|lunge|split squat|step.?up)${P}`).test(n)) return 1400;
+  if (new RegExp(`\\b(bench|press|ohp|overhead|shoulder press|military)${P}`).test(n)) return 1200;
+  if (new RegExp(`\\b(row|pull.?up|chin.?up|pulldown|lat)${P}`).test(n)) return 1100;
+  if (new RegExp(`\\b(curl|extension|raise|fly|kickback|pushdown)${P}`).test(n)) return 800;
+  if (new RegExp(`\\b(calf|calves|shrug|wrist)${P}`).test(n)) return 700;
   return 1000;
 }
 
