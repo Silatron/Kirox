@@ -22,6 +22,7 @@
     "@supabase/supabase-js": "^2.99.3",
     "expo": "~54.0.37",
     "expo-background-fetch": "~14.0.9",
+    "expo-build-properties": "~1.0.10",
     "expo-calendar": "~15.0.8",
     "expo-camera": "~17.0.10",
     "expo-clipboard": "~8.0.8",

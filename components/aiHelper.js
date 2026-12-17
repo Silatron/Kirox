@@ -2,6 +2,7 @@ import { ACTION_PROMPT_ADDON } from "../lib/aiActions";
 import { buildLiveCoachPolicy, formatExerciseRuleForAI } from "../lib/exerciseRules";
 import { supabase } from "../lib/supabase";
 import { normalizeWorkoutPlan as normalizeWorkoutPlanFromStore } from "./workoutStore";
+import { loadPhotosToAiAllowed } from "./gymMonitorStore";
 
 const ENDPOINT = `${process.env.EXPO_PUBLIC_SUPABASE_URL}/functions/v1/gemini-proxy`;
 const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
@@ -63,6 +64,17 @@ function n(value, fallback = 0) {
   return Number.isFinite(x) ? x : fallback;
 }
 
+// The model sometimes answers "false" as a string, and !!"false" is true
+function yes(value) {
+  if (value === true) return true;
+  return /^(true|yes)$/i.test(String(value ?? "").trim());
+}
+
+function no(value) {
+  if (value === false) return true;
+  return /^(false|no)$/i.test(String(value ?? "").trim());
+}
+
 function getCandidateText(data) {
   const parts = data?.candidates?.[0]?.content?.parts;
   if (!Array.isArray(parts)) return "";
@@ -78,7 +90,10 @@ function extractJson(text) {
   const firstBrace = cleaned.indexOf("{");
   const lastBrace = cleaned.lastIndexOf("}");
   if (firstBrace >= 0 && lastBrace > firstBrace) {
-    try { return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1)); } catch {}
+    const body = cleaned.slice(firstBrace, lastBrace + 1);
+    try { return JSON.parse(body); } catch {}
+    // Trailing commas are the most common slip in model JSON
+    try { return JSON.parse(body.replace(/,\s*([}\]])/g, "$1")); } catch {}
   }
   const firstBracket = cleaned.indexOf("[");
   const lastBracket = cleaned.lastIndexOf("]");
@@ -219,7 +234,10 @@ function buildGenerationConfig({
   temperature = 0.4,
   maxOutputTokens = 2200,
 } = {}) {
-  const config = { temperature, maxOutputTokens };
+  // A model that thinks before answering spends part of this budget on thinking, so a tiny JSON
+  // budget can come back empty. The cap only limits length; short answers still cost the same.
+  const cap = responseMimeType === "application/json" ? Math.max(1024, Number(maxOutputTokens) || 0) : maxOutputTokens;
+  const config = { temperature, maxOutputTokens: cap };
   if (responseMimeType) config.responseMimeType = responseMimeType;
   return config;
 }
@@ -255,12 +273,18 @@ async function callGeminiRequest(parts, systemPrompt, options = {}) {
 
     if (!response.ok) {
       const txt = await response.text().catch(() => "");
-      throw new Error(`Gemini API error ${response.status}: ${txt || "No body returned"}`);
+      const httpErr = new Error(`Gemini API error ${response.status}: ${txt || "No body returned"}`);
+      httpErr.status = response.status;
+      throw httpErr;
     }
 
     const data = await response.json();
     const text = getCandidateText(data);
-    if (!text) throw new Error("Gemini returned an empty response.");
+    if (!text) {
+      const reason = data?.candidates?.[0]?.finishReason || data?.promptFeedback?.blockReason || "";
+      if (reason === "MAX_TOKENS") console.warn("Gemini ran out of output room before answering");
+      throw new Error(`Gemini returned an empty response.${reason ? ` (${reason})` : ""}`);
+    }
     return text;
   } catch (err) {
     const message = String(err?.message || err || "").toLowerCase();
@@ -296,12 +320,18 @@ async function callGeminiMultiTurn(contents, systemPrompt, options = {}) {
 
     if (!response.ok) {
       const txt = await response.text().catch(() => "");
-      throw new Error(`Gemini API error ${response.status}: ${txt || "No body returned"}`);
+      const httpErr = new Error(`Gemini API error ${response.status}: ${txt || "No body returned"}`);
+      httpErr.status = response.status;
+      throw httpErr;
     }
 
     const data = await response.json();
     const text = getCandidateText(data);
-    if (!text) throw new Error("Gemini returned an empty response.");
+    if (!text) {
+      const reason = data?.candidates?.[0]?.finishReason || data?.promptFeedback?.blockReason || "";
+      if (reason === "MAX_TOKENS") console.warn("Gemini ran out of output room before answering");
+      throw new Error(`Gemini returned an empty response.${reason ? ` (${reason})` : ""}`);
+    }
     return text;
   } catch (err) {
     const message = String(err?.message || err || "").toLowerCase();
@@ -1079,6 +1109,8 @@ Return ONLY valid JSON: {"ready": boolean, "feedback": "max 35 chars — short i
 
 export async function identifyExerciseFromImage({ base64, mimeType = "image/jpeg", exerciseNames = [] } = {}) {
   if (!base64) return { exercise: null, confidence: "low", formNote: null };
+  // Live Train photos go to the AI only after the lifter agreed on the consent screen
+  if (!(await loadPhotosToAiAllowed())) return { exercise: null, confidence: "low", formNote: null };
   const list = exerciseNames.length ? `The session includes: ${exerciseNames.join(", ")}.` : "";
   const prompt = `What gym exercise is the person performing in this photo? ${list}
 Return ONLY JSON: {"exercise": "exact name or null", "confidence": "high|medium|low", "formNote": "one short coaching tip or null"}`;
@@ -1088,7 +1120,8 @@ Return ONLY JSON: {"exercise": "exact name or null", "confidence": "high|medium|
       "You are a gym exercise identification AI. Identify exercises accurately from photos.",
       { responseMimeType: "application/json", temperature: 0.1, maxOutputTokens: 120, timeoutMs: 8000 }
     );
-    const p = typeof text === "string" ? JSON.parse(text) : text;
+    // Tolerate fenced or slightly wrapped JSON — a parse error otherwise turns the feature off
+    const p = (typeof text === "string" ? extractJson(text) : text) || {};
     return { exercise: p?.exercise || null, confidence: p?.confidence || "low", formNote: p?.formNote || null };
   } catch {
     return { exercise: null, confidence: "low", formNote: null };
@@ -1113,6 +1146,7 @@ export async function identifyLoadFromImage({
 } = {}) {
   const empty = { weightKg: null, equipment: "unknown", confidence: "low", evidence: "", barKg: null, perSideKg: null, plates: [], matchesPlan: false, autoAccept: false };
   if (!base64) return empty;
+  if (!(await loadPhotosToAiAllowed())) return empty;
 
   const planned = n(plannedWeightKg, 0) > 0 ? n(plannedWeightKg, 0) : null;
   const prompt = `Identify the load being lifted in this gym camera frame.
@@ -1231,6 +1265,7 @@ Generate specific, actionable adjustments. Return ONLY JSON:
 
 export async function recognizeGymMember({ frameBase64, mimeType = "image/jpeg", members = [] } = {}) {
   if (!frameBase64 || !members.length) return { recognized: false, memberId: null, name: null };
+  if (!(await loadPhotosToAiAllowed())) return { recognized: false, memberId: null, name: null };
   const memberParts = members.flatMap(m => [
     { inlineData: { mimeType: "image/jpeg", data: m.faceBase64 } },
     { text: `Above photo: ${m.name} (id:${m.id})` },
@@ -1271,6 +1306,7 @@ export async function classifyGymActivity({
   faultCounts = {},
 } = {}) {
   if (!base64) return { phase: "unknown" };
+  if (!(await loadPhotosToAiAllowed())) return { phase: "unknown" };
 
   let policy;
   try {
@@ -1339,7 +1375,8 @@ Confidence rules:
     const text = await callGeminiParts(
       [{ text: prompt }, { inlineData: { mimeType, data: base64 } }],
       "You are a gym activity and rep-phase classifier. Respond only with the JSON object described.",
-      { responseMimeType: "application/json", temperature: 0.1, maxOutputTokens: 160, timeoutMs: 5000 }
+      // Full-size IP camera frames often take longer than 5 s to upload and classify
+      { responseMimeType: "application/json", temperature: 0.1, maxOutputTokens: 160, timeoutMs: 8000 }
     );
     const parsed = extractJson(text) || {};
     const phase = ["exercising", "resting", "absent", "unknown"].includes(parsed.phase)
@@ -1360,24 +1397,37 @@ Confidence rules:
       movementPhase,
       cue: String(parsed.cue || "").trim(),
       repEstimate,
-      safetyFlag: !!parsed.safetyFlag,
+      safetyFlag: yes(parsed.safetyFlag),
     };
   } catch {
-    return { phase: "unknown", movementPhase: "unknown" };
+    // failed: no answer at all (offline, signed out, limit reached), so callers can back off
+    return { phase: "unknown", movementPhase: "unknown", failed: true };
   }
 }
+
+const UNCLEAR_FRAME_RE = /\b(can'?t|cannot|can not|unable to|couldn'?t) (see|tell|make out|judge)\b|\bno (one|person|athlete|body)\b|\bnot (clearly )?visible\b|\bout of (frame|view)\b|\btoo (dark|blurry)\b/i;
 
 export async function analyzeFormFromImage({
   base64,
   mimeType = "image/jpeg",
+  frames = null,
+  measured = [],
   exerciseName = "Exercise",
   exerciseGroup = "",
   setData = {},
   coachingFocus = "",
   recentIssues = [],
   faultCounts = {},
+  setContext: where = null,
 } = {}) {
-  if (!base64) throw new Error("No image captured.");
+  // frames: [{ base64, mimeType, label }] taken during the set. A lone base64 is a photo the
+  // lifter asked for by hand.
+  const shots = Array.isArray(frames) && frames.length
+    ? frames.filter((f) => f?.base64).slice(0, 4)
+    : (base64 ? [{ base64, mimeType, label: "photo taken just now" }] : []);
+  if (!shots.length) throw new Error("No image captured.");
+  if (!(await loadPhotosToAiAllowed())) throw new Error("Photos to the AI are off.");
+  const midSet = Array.isArray(frames) && frames.length > 0;
 
   const setContext = [
     setData?.weight ? `Weight: ${setData.weight}kg` : "",
@@ -1387,15 +1437,7 @@ export async function analyzeFormFromImage({
   ].filter(Boolean).join(", ");
 
   let ruleBlock = "";
-  let policy = null;
   try {
-    policy = buildLiveCoachPolicy({
-      exerciseName,
-      group: exerciseGroup,
-      planFocus: coachingFocus,
-      recentIssues,
-      faultCounts,
-    });
     ruleBlock = formatExerciseRuleForAI(exerciseName, exerciseGroup, {
       planFocus: coachingFocus,
       recentIssues,
@@ -1405,80 +1447,126 @@ export async function analyzeFormFromImage({
     });
   } catch {
     ruleBlock = "";
-    policy = null;
   }
 
+  const measuredLines = (Array.isArray(measured) ? measured : []).filter(Boolean);
+  // Where this set sits in the exercise, and what the coach said last set
+  const w = where || {};
+  const placeLines = [
+    w.setNo && w.setsTotal ? `This was set ${w.setNo} of ${w.setsTotal}${w.isLastSet ? ", the last set of this exercise today" : ""}.` : "",
+    w.previousSetReps ? `Previous set: ${w.previousSetReps} reps${w.previousSetWeight ? ` at ${w.previousSetWeight}kg` : ""}.` : "",
+    w.loadDecision ? `The app already told them about the weight: "${String(w.loadDecision).slice(0, 140)}"` : "",
+    w.previousDebrief?.say ? `What you said after the previous set: "${String(w.previousDebrief.say).slice(0, 160)}"` : "",
+    w.previousDebrief?.fault ? `The fault you called then: ${String(w.previousDebrief.fault).slice(0, 120)}` : "",
+  ].filter(Boolean);
+  const frameList = shots.map((f, i) => `Image ${i + 1}: ${f.label || "during the set"}`).join("\n");
+
   const prompt = `
-You are Kirox, an expert strength and conditioning coach. You are watching a gym session via a tablet camera.
-This is a snapshot captured at the END of a set, showing the athlete's position.
+You are Kirox, a strength coach standing beside the lifter. You can't see video, so you get:
+${midSet ? "- frames the camera grabbed DURING the set, at the positions listed below" : "- one photo the lifter just asked you to look at"}
+${measuredLines.length ? "- what on-device body tracking measured on every rep" : ""}
 
 Exercise: ${exerciseName}
-${setContext ? `Set data: ${setContext}` : ""}
-${ruleBlock ? `\n${ruleBlock}` : ""}
+${setContext ? `Set: ${setContext}` : ""}
+${placeLines.length ? placeLines.join("\n") : ""}
+${frameList}
+${measuredLines.length ? `\nMeasured on the set:\n${measuredLines.map((l) => `- ${l}`).join("\n")}` : ""}
+${ruleBlock ? `\nWhat to look out for on this lift (a checklist, not a list of things to report):\n${ruleBlock}` : ""}
 
-Analyse the visible body position, form, and technique for THIS lift specifically.
-Coach like a real PT: short, direct, exercise-specific. No generic encouragement ("great job", "keep it up").
-If the image is unclear, say what is uncertain — do not invent form faults or loads.
-If the same issue repeated (see last set issue / escalation), escalate: be firmer and more specific.
-Return STRICT JSON only.
+How to judge:
+- First check the images show ${exerciseName}. If they show a different movement, set exerciseMatch false and leave fault, say and nextSetCue empty.
+- If more than one person is visible, judge only the one doing the lift nearest the camera. If you can't tell who, athleteVisible false.
+- A blurred or dark image is not evidence. A fault must show in at least two images, or in one image plus a measurement.
+- Joint angles come from a single 2D camera and can be off by 10-15° when the lifter isn't side-on. Don't call depth or range on one angle alone.
+- Only call a fault you can clearly see or that the measurements show. Name the rep it showed on.
+- Never judge from someone standing between reps, setting up or racking. If no image shows a rep, say so.
+- Most sets don't need a correction. If nothing clearly needs fixing, leave "fault" empty. Don't invent one.
+- If you called a fault last set: say whether it got better or stayed. If it stayed, be firmer and use a different cue.
+- Compare with the previous set when it helps ("one more than last set", "the same eight, cleaner").
+- Don't talk about changing the weight; the app has made that call (quoted above if it said anything). Never contradict it.
+- Keep any target inside the planned reps. On a 6-8 set, chase 8, not 10.
+- On the last set of the exercise there is no next set: give one thing to take into next session instead.
 
+How to talk ("say"):
+- Like a good coach talking to the lifter between sets: plain spoken words, contractions, honest.
+- 1 or 2 short sentences, under 22 words. One point that matters, then what to do next set.
+- No cheerleading ("great job", "awesome", "keep it up"), no jargon ("RPE", "eccentric", "ROM"), no hedging.
+- Push them to get better. A clean set with reps left: say so and give them something to chase (a rep more, a slower way down, a pause). A breakdown: say what to fix, not that they failed.
+- Examples of the tone only: "Depth was there all set. Last two, your knees drifted in, so push them out." / "Clean, and one more than last set. Same again, and own the last rep." / "Better. Knees stayed out this time."
+
+Return STRICT JSON only:
 {
-  "overall": "One sentence coaching assessment — be direct and specific to this lift",
+  "athleteVisible": true,
+  "exerciseMatch": true,
+  "seen": "One plain sentence on what you actually saw, naming the rep",
+  "fault": "The one fault that matters most, with the rep it showed on, or empty",
+  "positives": ["something specific done well, or empty"],
+  "say": "What you'd say to them now",
+  "nextSetCue": "2 to 5 words to remember next set, or empty",
   "score": 7,
-  "positives": ["string"],
-  "corrections": ["string"],
-  "nextSetCue": "One short focus cue for their next set",
-  "tempoNote": "One sentence on pacing/tempo vs target ${policy?.tempoLabel || "controlled tempo"} if useful, or empty string",
   "safetyFlag": false,
-  "repCount": null,
   "estimatedWeight": null,
   "weightConfidence": "none|low|medium|high",
-  "weightEvidence": "brief reason, e.g. visible dumbbell number, plate stack, or not visible"
+  "weightEvidence": "what showed the weight, or not visible"
 }
 
 Rules:
-- Only valid JSON, no markdown
-- score 1–10 (10 = perfect)
-- positives: 1–2 things done well (specific to this lift), or empty if unclear
-- corrections: 1–3 specific actionable fixes using the common faults / form cues for this exercise (empty if excellent or unclear)
-- nextSetCue: the single most important thing for next set — prefer escalation if a fault is repeating
-- tempoNote: compare to target tempo when useful; else ""
-- safetyFlag: true only if genuine injury risk visible
-- repCount: integer estimate of reps completed this set if you can infer from context (e.g. fatigue, setup position, set data), else null
-- estimatedWeight: number in kg only if a dumbbell label, plate stack, machine stack, or bar loading is clearly visible; otherwise null
-- weightConfidence: "high" only for readable numbers or obvious plate math, "medium" for likely plate math, "low" for rough visual estimate, "none" when not visible
-- weightEvidence: short explanation of what was visible or why weight could not be identified
-- Mention weight/reps only if present in set data or clearly visible
-- If image is too dark or unclear, say so in overall and score 5
+- athleteVisible: false when no image shows a person doing a rep clearly enough to judge (empty frame, too dark, blocked). Then fault, say and nextSetCue are "".
+- score 1-10 for the form you could see (10 = textbook).
+- safetyFlag: true only for a real injury risk you can see.
+- estimatedWeight: kg, only when a dumbbell number, plate stack or machine pin is clearly readable; otherwise null.
   `.trim();
 
+  const parts = [{ text: prompt }];
+  shots.forEach((f, i) => {
+    parts.push({ text: `Image ${i + 1}: ${f.label || "during the set"}` });
+    parts.push({ inlineData: { mimeType: f.mimeType || "image/jpeg", data: f.base64 } });
+  });
+
   const text = await callGeminiParts(
-    [{ text: prompt }, { inlineData: { mimeType, data: base64 } }],
-    "You are Kirox, an expert strength coach watching gym exercise form from a live camera. Be direct, specific, lift-aware, and practical. No generic cheerleading.",
+    parts,
+    "You are Kirox, a strength coach watching a lifter's set. You talk like a real coach: short, honest, specific, and you push them to get better. You only call what you can see.",
     {
       responseMimeType: "application/json",
-      temperature: 0.3,
-      maxOutputTokens: 600,
-      timeoutMs: 20000,
+      temperature: 0.4,
+      // Room for a model that thinks before answering; a cut-off reply reads as "unclear"
+      maxOutputTokens: 1200,
+      timeoutMs: 25000,
     }
   );
 
-  const parsed = extractJson(text) || {};
+  const json = extractJson(text);
+  const parsed = json || {};
+  const seen = cleanText(parsed?.seen || parsed?.overall, "");
+  const fault = cleanText(parsed?.fault);
+  const corrections = fault
+    ? [fault]
+    : (Array.isArray(parsed?.corrections) ? parsed.corrections.map((x) => cleanText(x)).filter(Boolean).slice(0, 2) : []);
+  const spoken = cleanText(parsed?.say);
+  // Nobody doing a rep in view (setting up, walked off, camera blocked): not form feedback.
+  // An empty, cut-off or blocked reply isn't a review either — don't present it as one.
+  const unclear = !json
+    || no(parsed?.athleteVisible)
+    || no(parsed?.exerciseMatch)
+    || (!corrections.length && !spoken && UNCLEAR_FRAME_RE.test(seen));
 
   return {
-    overall: cleanText(parsed?.overall, "Form captured."),
+    unclear,
+    fromFrames: midSet ? shots.length : 0,
+    overall: seen || spoken || "Form checked.",
+    spoken: unclear ? "" : spoken,
     score: Math.min(10, Math.max(1, Number(parsed?.score) || 7)),
     positives: Array.isArray(parsed?.positives)
       ? parsed.positives.map((x) => cleanText(x)).filter(Boolean).slice(0, 2)
       : [],
-    corrections: Array.isArray(parsed?.corrections)
-      ? parsed.corrections.map((x) => cleanText(x)).filter(Boolean).slice(0, 3)
-      : [],
-    nextSetCue: cleanText(parsed?.nextSetCue),
-    tempoNote: cleanText(parsed?.tempoNote),
-    safetyFlag: !!parsed?.safetyFlag,
-    repCount: Number.isInteger(parsed?.repCount) ? parsed.repCount : null,
-    estimatedWeight: Number.isFinite(Number(parsed?.estimatedWeight)) ? Number(parsed.estimatedWeight) : null,
+    corrections: unclear ? [] : corrections,
+    nextSetCue: unclear ? "" : cleanText(parsed?.nextSetCue),
+    tempoNote: "",
+    safetyFlag: !unclear && yes(parsed?.safetyFlag),
+    repCount: null,
+    estimatedWeight: parsed?.estimatedWeight != null && String(parsed.estimatedWeight).trim() !== "" && Number(parsed.estimatedWeight) > 0
+      ? Number(parsed.estimatedWeight)
+      : null,
     weightConfidence: ["none", "low", "medium", "high"].includes(cleanText(parsed?.weightConfidence).toLowerCase())
       ? cleanText(parsed.weightConfidence).toLowerCase()
       : "none",
@@ -1497,6 +1585,7 @@ export async function analyzeFormFromVideo({
   faultCounts = {},
 } = {}) {
   if (!base64) throw new Error("No video data provided.");
+  if (!(await loadPhotosToAiAllowed())) throw new Error("Photos to the AI are off.");
 
   const setContext = [
     setData?.weight ? `Weight: ${setData.weight}kg` : "",
@@ -1586,7 +1675,7 @@ Rules:
       : [],
     nextSetCue: cleanText(parsed?.nextSetCue),
     tempoNote: cleanText(parsed?.tempoNote),
-    safetyFlag: !!parsed?.safetyFlag,
+    safetyFlag: yes(parsed?.safetyFlag),
   };
 }
 

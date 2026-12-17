@@ -13,6 +13,8 @@
  * Pure JS, no React / native imports.
  */
 
+import { checkRep, contradicts, frameRecord, looksLike, movementFamily, repFeatures } from "../../lib/movementSignature";
+
 const LM = {
   lShoulder: 11, rShoulder: 12,
   lElbow: 13, rElbow: 14,
@@ -40,29 +42,59 @@ const SETTLE_SPREAD_DEG = 10;
 const RETURN_FRACTION = 0.3;      // back within 30% of the ROM = returned to start
 const LEAVE_FRACTION = 0.45;      // moved 45% of min ROM = left the start
 const AWAY_TIMEOUT_MS = 12000;    // stuck away this long = re-learn the start
-const ABSENT_AFTER_MS = 2000;
+// Gone this long = walked off. Judged from the torso as well as the tracked joint, so plates
+// hiding a knee at the floor or ankles cut off by the frame don't end the set mid-set.
+const ABSENT_AFTER_MS = 3500;
+const TORSO_POINTS = [11, 12, 23, 24]; // shoulders and hips
 const PARTIAL_ROM_RATIO = 0.7;
+// Someone walking past moves across the frame; a lifter stays put. A "rep" where the body slid
+// sideways more than this many torso lengths isn't counted (lunges, step-ups and jumps travel, so
+// they're left out of the check)
+const WALK_DRIFT_TORSOS = 1.0;
+const BODY_TRACK_MS = 8000;
+// Pose frames kept to check each rep's movement against the exercise's signature
+const FRAME_KEEP_MS = 14000;
+// Wrong-movement reps this close together mean the lifter is doing a different lift
+const MISMATCH_WINDOW_MS = 25000;
+const MISMATCH_REPEAT_MS = 30000;
+const REP_WINDOW_OUT_MS = 2000;
 
 function clean(value = "") {
   return String(value ?? "").trim().toLowerCase();
 }
 
 /**
- * Which joint drives the rep for an exercise. Returns null for "auto".
+ * Which joint drives the rep for an exercise. Returns null for "auto", or "none" for lifts
+ * pose can't count (holds, carries, cardio, calf raises, shrugs, flies) — presence only.
+ * The name decides first, with plurals ("Squats", "Bicep Curls"); the muscle group is only a
+ * fallback, so a word in the name like "Back" in "Back Squats" can't pick the wrong joint.
  * Order matters (e.g. "leg press" before "press").
  */
 export function jointForExercise(exerciseName = "", group = "") {
-  const n = `${clean(exerciseName)} ${clean(group)}`;
-  if (!n.trim()) return null;
-  if (/\b(leg press|hack squat|squat|lunge|split squat|step.?up|leg extension|leg curl|hamstring curl|pistol|sissy|box jump)\b/.test(n)) return "knee";
-  if (/\b(deadlift|rdl|romanian|good morning|hip thrust|glute bridge|hinge|kettlebell swing|swing|back extension|hyperextension|pull.?through)\b/.test(n)) return "hip";
-  if (/\b(lateral raise|side raise|front raise|rear delt|reverse fly|y.?raise|lu raise)\b/.test(n)) return "shoulder";
-  if (/\b(bench|press|ohp|push.?up|press.?up|dip|curl|tricep|triceps|pushdown|skull|extension|kickback|row|pull.?up|chin.?up|pulldown|pull.?down)\b/.test(n)) return "elbow";
-  if (/\b(quads|glutes|legs)\b/.test(n)) return "knee";
-  if (/\b(hamstrings|posterior)\b/.test(n)) return "hip";
-  if (/\b(biceps|triceps|arms|chest|back|lats)\b/.test(n)) return "elbow";
-  if (/\b(shoulders|delts)\b/.test(n)) return "shoulder";
+  const n = clean(exerciseName);
+  const g = clean(group);
+  if (!n && !g) return null;
+  const S = "(?:e?s)?\\b"; // optional plural, then word end
+  const has = (words) => new RegExp(`\\b(?:${words})${S}`).test(n);
+  if (has("rear delt|reverse fly|reverse flye")) return "shoulder";
+  if (has("walking lunge|lunge")) return "knee";
+  if (has("plank|wall sit|hold|isometric|dead hang|carry|carries|farmer|suitcase walk|run|running|jog|treadmill|bike|cycle|cycling|erg|row(?:ing)? machine|rower|ski erg|sled|skip|skipping|jump rope|burpee|mountain climber|jumping jack|calf raise|calf press|tibialis|shrug|fly|flye|flies|pec deck|crossover|hip abduction|abductor|adductor|banded walk|monster walk|stretch|mobility|foam roll")) return "none";
+  if (has("nordic|leg press|hack squat|squat|lunge|split squat|step.?up|leg extension|leg curl|hamstring curl|pistol|sissy|box jump|wall ball|thruster")) return "knee";
+  if (has("deadlift|rdl|romanian|good morning|hip thrust|glute bridge|frog pump|hinge|kettlebell swing|swing|back extension|hip extension|hyperextension|reverse hyper|pull.?through|glute kickback|donkey kick")) return "hip";
+  if (has("kickback") && /\b(glute|glutes|legs|hamstrings)\b/.test(g)) return "hip";
+  if (has("straight.?arm pulldown|straight.?arm pull.?down|pullover|lateral raise|side raise|front raise|y.?raise|lu raise|upright row")) return "shoulder";
+  if (has("bench|press|ohp|push.?up|press.?up|dip|curl|tricep|triceps|pushdown|skull ?crusher|skull|extension|kickback|row|pull.?up|chin.?up|pulldown|pull.?down")) return "elbow";
+  if (/\b(calves|calf)\b/.test(g)) return "none";
+  if (/\b(quads|glutes|legs)\b/.test(g)) return "knee";
+  if (/\b(hamstrings|posterior)\b/.test(g)) return "hip";
+  if (/\b(biceps|triceps|arms|chest|back|lats)\b/.test(g)) return "elbow";
+  if (/\b(shoulders|delts)\b/.test(g)) return "shoulder";
   return null;
+}
+
+/** One-arm / one-leg / alternating lifts: each side is tracked on its own. */
+export function isUnilateralExercise(exerciseName = "") {
+  return /\b(single|one|1)[ -]?(arm|leg|hand)|\b(bulgarian|split squat|lunge|step.?up|pistol|alternating|alt\.? |concentration|kickstand)/.test(clean(exerciseName));
 }
 
 function point(landmarks, idx) {
@@ -73,6 +105,82 @@ function point(landmarks, idx) {
   const v = Array.isArray(p) ? p[3] : (p.visibility ?? p.v);
   if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
   return { x, y, v: Number.isFinite(v) ? v : 1 };
+}
+
+function torsoVisible(landmarks) {
+  let seen = 0;
+  for (const idx of TORSO_POINTS) {
+    const p = point(landmarks, idx);
+    if (p && p.v >= MIN_VISIBILITY) seen += 1;
+  }
+  return seen >= 2;
+}
+
+/**
+ * Two reps that open a set: true when the body moved sideways from the first rep's start to the
+ * second rep's end by more than a torso length (someone walking slowly past). Lifts that travel are
+ * never flagged.
+ */
+export function repsTravelled(first, second, exerciseName = "") {
+  if (travelsDuringRep(exerciseName) || !first?.body || !second?.body) return false;
+  const torso = (first.body.torso + second.body.torso) / 2;
+  return torso > 0 && Math.abs(second.body.toX - first.body.fromX) / torso > WALK_DRIFT_TORSOS;
+}
+
+const PART_NAMES = {
+  11: "shoulders", 12: "shoulders", 13: "elbows", 14: "elbows", 15: "hands", 16: "hands",
+  23: "hips", 24: "hips", 25: "knees", 26: "knees", 27: "feet", 28: "feet",
+};
+
+function inShot(p) {
+  return !!p && p.v >= MIN_VISIBILITY && p.x >= -0.02 && p.x <= 1.02 && p.y >= -0.02 && p.y <= 1.02;
+}
+
+/**
+ * The body part the camera needs for this lift but can't see ("feet", "hands"…), or null when
+ * either side is fully in shot. Null for lifts that aren't counted from a joint, and when nobody's
+ * torso is in view (that's "nobody there", not "out of shot").
+ */
+export function outOfShotPart(landmarks, exerciseName = "", group = "") {
+  if (!Array.isArray(landmarks) || landmarks.length < 29 || !torsoVisible(landmarks)) return null;
+  const joint = jointForExercise(exerciseName, group);
+  if (!joint || joint === "none") return null;
+  let firstMissing = null;
+  for (const triple of JOINT_POINTS[joint]) {
+    const missing = triple.find((idx) => !inShot(point(landmarks, idx)));
+    if (missing == null) return null;
+    // The end of the chain (feet, hands) is what a frame usually cuts off, so name that first
+    if (firstMissing == null || triple.indexOf(missing) > triple.indexOf(firstMissing)) firstMissing = missing;
+  }
+  return PART_NAMES[firstMissing] || "body";
+}
+
+/** Torso centre and length (aspect-corrected), or null when the torso isn't clear. */
+function bodyFrame(landmarks, aspect = 1) {
+  const pts = TORSO_POINTS.map((idx) => point(landmarks, idx));
+  if (pts.some((p) => !p || p.v < MIN_VISIBILITY)) return null;
+  const [ls, rs, lh, rh] = pts;
+  const sx = ((ls.x + rs.x) / 2) * aspect;
+  const sy = (ls.y + rs.y) / 2;
+  const hx = ((lh.x + rh.x) / 2) * aspect;
+  const hy = (lh.y + rh.y) / 2;
+  const torso = Math.hypot(sx - hx, sy - hy);
+  if (!(torso > 0.02)) return null;
+  return { cx: (sx + hx) / 2, torso };
+}
+
+/** Lifts where the body travels on purpose, so sideways drift doesn't mean someone else. */
+export function travelsDuringRep(exerciseName = "") {
+  return /\b(lunge|lunges|walking|step.?ups?|jumps?|jumping|skater|sled|carry|carries)\b/.test(clean(exerciseName));
+}
+
+/** How far the body slid sideways between two times, in torso lengths (null without enough frames). */
+function sidewaysDrift(track, from, to) {
+  const span = track.filter((f) => f.t >= from && f.t <= to);
+  if (span.length < 3) return null;
+  const xs = span.map((f) => f.cx);
+  const torso = span.map((f) => f.torso).sort((a, b) => a - b)[Math.floor(span.length / 2)];
+  return (Math.max(...xs) - Math.min(...xs)) / torso;
 }
 
 function angleAt(a, b, c, aspect = 1) {
@@ -106,10 +214,29 @@ export function jointAngle(landmarks, joint, aspect = 1) {
     if (ang != null) reads.push({ angle: ang, visibility: vis });
   }
   if (!reads.length) return null;
-  if (reads.length === 2 && Math.min(reads[0].visibility, reads[1].visibility) >= 0.7) {
-    return { angle: (reads[0].angle + reads[1].angle) / 2, visibility: Math.min(reads[0].visibility, reads[1].visibility) };
-  }
-  return reads.sort((x, y) => y.visibility - x.visibility)[0];
+  // Weighted by visibility, so the angle doesn't jump 15-20° when the far side's visibility
+  // crosses a threshold (at 45° that jump read as movement and held the set open)
+  const w = reads.map((r) => Math.max(0.001, Math.min(1, (r.visibility - MIN_VISIBILITY) / 0.35)) ** 2);
+  const sw = w.reduce((a, b) => a + b, 0);
+  return { angle: reads.reduce((a, r, i) => a + r.angle * w[i], 0) / sw, visibility: Math.max(...reads.map((r) => r.visibility)) };
+}
+
+/** Each side's angle on its own: [{ side: 0|1, angle, visibility }]. */
+function jointAngleSides(landmarks, joint, aspect = 1) {
+  const sides = JOINT_POINTS[joint];
+  if (!sides) return [];
+  const reads = [];
+  sides.forEach(([ia, ib, ic], side) => {
+    const a = point(landmarks, ia);
+    const b = point(landmarks, ib);
+    const c = point(landmarks, ic);
+    if (!a || !b || !c) return;
+    const vis = Math.min(a.v, b.v, c.v);
+    if (vis < MIN_VISIBILITY) return;
+    const ang = angleAt(a, b, c, aspect);
+    if (ang != null) reads.push({ side, angle: ang, visibility: vis });
+  });
+  return reads;
 }
 
 function createCycle(joint) {
@@ -126,6 +253,8 @@ function createCycle(joint) {
     leftStartAt: 0,
     lastAtStartAt: 0,
     prevEma: null,
+    returnLow: null,
+    backBest: null,
   };
 }
 
@@ -161,11 +290,18 @@ function updateCycle(c, value, t) {
     // Just counted a rep on the way back — wait to reach the start again,
     // or catch a touch-and-go rep that turns around short of full lockout.
     const d = v - c.baseline;
+    // Furthest back toward the start so far on this return
+    if (c.returnLow == null || c.dir * (v - c.returnLow) < 0) c.returnLow = v;
     if (Math.abs(d) <= c.minRom * 0.25 || -c.dir * d > 0) {
       c.state = "start";
       c.lastAtStartAt = t;
+      c.returnLow = null;
       if (-c.dir * d > 0) c.baseline = v;
-    } else if (c.prevEma != null && c.dir * (v - c.prevEma) > 1.5) {
+    } else if (c.dir * (v - c.returnLow) >= Math.max(4, c.minRom * 0.2)) {
+      // A real touch-and-go turnaround, not one jittery frame on a slow way up
+      // (that used to count a second rep near lockout on deep squats and full curls)
+      c.returnLow = null;
+      c.backBest = null;
       c.state = "away";
       c.extreme = v;
       c.extremeAt = t;
@@ -186,6 +322,7 @@ function updateCycle(c, value, t) {
     if (Math.abs(d) >= c.minRom * LEAVE_FRACTION && (!c.dir || Math.sign(d) === c.dir)) {
       c.state = "away";
       c.dir = Math.sign(d);
+      c.backBest = null;
       c.extreme = v;
       c.extremeAt = t;
       c.leftStartAt = c.lastAtStartAt || t;
@@ -201,10 +338,39 @@ function updateCycle(c, value, t) {
   if (c.dir * (v - c.extreme) > 0) {
     c.extreme = v;
     c.extremeAt = t;
+    c.backBest = null;
+    c.progressAt = t;
+  } else if (c.backBest == null || c.dir * (v - c.backBest) < 0) {
+    c.progressAt = t;
+    // Furthest back toward the start since the turnaround
+    c.backBest = v;
   }
   const rom = Math.abs(c.extreme - c.baseline);
   const back = Math.abs(v - c.baseline);
   const crossedBack = c.dir * (v - c.baseline) < 0;
+  // Constant-tension / touch-and-go reps that turn around before lockout: came back at least
+  // half the range, then clearly reversed into the next rep
+  const shortTurn = c.backBest != null
+    && Math.abs(c.extreme - c.backBest) >= rom * 0.5
+    && c.dir * (v - c.backBest) >= Math.max(4, c.minRom * 0.2);
+
+  if (rom >= c.minRom && shortTurn && back > rom * RETURN_FRACTION) {
+    const rep = {
+      joint: c.joint,
+      rom: Math.round(rom),
+      startAngle: Math.round(c.baseline),
+      turnAngle: Math.round(c.extreme),
+      outMs: Math.max(0, c.extremeAt - c.leftStartAt),
+      backMs: Math.max(0, t - c.extremeAt),
+      at: t,
+    };
+    // Already heading into the next rep
+    c.extreme = v;
+    c.extremeAt = t;
+    c.leftStartAt = t;
+    c.backBest = null;
+    return rep;
+  }
 
   if (rom >= c.minRom && (back <= rom * RETURN_FRACTION || crossedBack)) {
     const rep = {
@@ -217,6 +383,7 @@ function updateCycle(c, value, t) {
       at: t,
     };
     c.state = "returning";
+    c.returnLow = v;
     c.lastAtStartAt = t;
     return rep;
   }
@@ -245,22 +412,48 @@ function cyclePhase(c) {
  */
 export function createPoseRepTracker(exerciseName = "", group = "", options = {}) {
   const lockedJoint = jointForExercise(exerciseName, group);
-  const joints = lockedJoint ? [lockedJoint] : JOINT_NAMES;
+  const countable = lockedJoint !== "none";
+  // One-arm / one-leg lifts: averaging both sides halves the range, and picking the clearer side
+  // can follow the idle limb — so each side gets its own cycle and either one counts the rep
+  const sides = countable && !!lockedJoint && isUnilateralExercise(exerciseName);
+  const joints = !countable ? [] : lockedJoint ? [lockedJoint] : JOINT_NAMES;
   const cycles = {};
-  joints.forEach((j) => { cycles[j] = createCycle(j); });
+  if (sides) {
+    cycles[`${lockedJoint}:0`] = createCycle(lockedJoint);
+    cycles[`${lockedJoint}:1`] = createCycle(lockedJoint);
+  } else {
+    joints.forEach((j) => { cycles[j] = createCycle(j); });
+  }
   return {
     exerciseName: String(exerciseName || ""),
-    joint: lockedJoint,            // null until auto mode locks onto a joint
+    joint: lockedJoint,            // null until auto mode locks onto a joint; "none" = presence only
     autoJoint: !lockedJoint,
+    sides,
     cycles,
     repCount: 0,
     reps: [],
     minRepMs: Number(options.minRepMs) > 0 ? Number(options.minRepMs) : 700,
-    restAfterMs: Number(options.restAfterMs) > 0 ? Number(options.restAfterMs) : 7000,
+    // Squats and deadlifts often reset for a few seconds between heavy reps — don't call that the end of the set
+    restAfterMs: Number(options.restAfterMs) > 0 ? Number(options.restAfterMs)
+      : (lockedJoint === "knee" || lockedJoint === "hip" ? 9000 : 7000),
     lastRepAt: 0,
     lastSeenAt: 0,
     lastAngle: null,
     firstMoveAt: 0,
+    // Recent torso positions, to tell a lifter (stays put) from someone walking past
+    bodyTrack: [],
+    checkDrift: !travelsDuringRep(exerciseName),
+    walkPastRejected: 0,
+    // Movement signature: reps that don't move like this exercise aren't counted, and the other
+    // joints are watched so a different lift (squats while bench is picked) is noticed
+    family: countable ? movementFamily(exerciseName) : null,
+    frames: [],
+    shadows: countable && lockedJoint && movementFamily(exerciseName)
+      ? Object.fromEntries(JOINT_NAMES.filter((j) => j !== lockedJoint).map((j) => [j, createCycle(j)]))
+      : {},
+    offPattern: [],
+    rejectedReps: 0,
+    lastMismatchAt: 0,
   };
 }
 
@@ -285,45 +478,183 @@ export function updatePoseRepTracker(tracker, landmarks, meta = {}) {
 
   if (!Array.isArray(landmarks) || landmarks.length < 29) return result;
 
-  const active = tracker.joint ? [tracker.joint] : Object.keys(tracker.cycles);
   let sawJoint = false;
+  let mainKey = null;
 
-  for (const joint of active) {
-    const read = jointAngle(landmarks, joint, aspect);
-    if (!read) continue;
-    sawJoint = true;
-    const cycle = tracker.cycles[joint];
-    if (!cycle) continue;
-    const rep = updateCycle(cycle, read.angle, t);
-    if (joint === (tracker.joint || active[0])) result.angle = Math.round(read.angle);
-    if (cycle.state === "away" && !tracker.firstMoveAt) tracker.firstMoveAt = t;
+  const body = bodyFrame(landmarks, aspect);
+  if (body) {
+    tracker.bodyTrack = tracker.bodyTrack || [];
+    tracker.bodyTrack.push({ t, cx: body.cx, torso: body.torso });
+    while (tracker.bodyTrack.length && t - tracker.bodyTrack[0].t > BODY_TRACK_MS) tracker.bodyTrack.shift();
+  }
+  // The body slid across the frame during this "rep": someone walking past, not a lift
+  const walkedPast = (rep) => {
+    if (!tracker.bodyTrack?.length) return false;
+    const from = rep.at - (rep.outMs || 0) - (rep.backMs || 0);
+    const drift = sidewaysDrift(tracker.bodyTrack, from, rep.at);
+    // Where the body was at the start and end of the rep, so a set's first reps can be checked
+    // together: a walker keeps going, a lifter comes back to the same spot
+    const at = (when) => {
+      let best = null;
+      for (const f of tracker.bodyTrack) if (!best || Math.abs(f.t - when) < Math.abs(best.t - when)) best = f;
+      return best;
+    };
+    const a = at(from);
+    const b = at(rep.at);
+    if (a && b) rep.body = { fromX: a.cx, toX: b.cx, torso: (a.torso + b.torso) / 2 };
+    if (drift != null) rep.drift = Math.round(drift * 100) / 100;
+    return tracker.checkDrift && drift != null && drift > WALK_DRIFT_TORSOS;
+  };
 
-    if (rep && !result.repCounted) {
-      if (t - tracker.lastRepAt < tracker.minRepMs) continue;
-      if (!tracker.joint) {
-        // Auto mode: lock onto the first joint that completes a clean rep
-        tracker.joint = joint;
-        Object.keys(tracker.cycles).forEach((j) => { if (j !== joint) delete tracker.cycles[j]; });
+  if (tracker.family) {
+    const rec = frameRecord(landmarks, aspect, t);
+    if (rec) {
+      tracker.frames.push(rec);
+      while (tracker.frames.length && t - tracker.frames[0].t > FRAME_KEEP_MS) tracker.frames.shift();
+    }
+  }
+  // A rep's way down can start long before the rep (the joint drifted during a pause or a fidget),
+  // so read from the last moment the joint was still near where the rep started
+  const repWindow = (rep) => {
+    const turnAt = rep.at - (rep.backMs || 0);
+    let from = turnAt - (rep.outMs || 0);
+    const key = rep.joint === "knee" || rep.joint === "elbow" || rep.joint === "hip" || rep.joint === "shoulder" ? rep.joint : null;
+    if (key && rep.rom > 0 && (rep.outMs || 0) > REP_WINDOW_OUT_MS) {
+      const nearStart = rep.startAngle - rep.rom * 0.25;
+      for (let i = tracker.frames.length - 1; i >= 0; i--) {
+        const f = tracker.frames[i];
+        if (f.t > turnAt) continue;
+        if (f.t < from) break;
+        const a = rep.side != null ? f[key][rep.side] : Math.max(...f[key].filter(Number.isFinite));
+        if (Number.isFinite(a) && a >= nearStart) { from = Math.max(from, f.t - 300); break; }
       }
-      const best = tracker.reps.reduce((m, r) => Math.max(m, r.rom), 0);
-      rep.partial = tracker.reps.length >= 1 && rep.rom < Math.max(best, rep.rom) * PARTIAL_ROM_RATIO;
-      tracker.repCount += 1;
-      tracker.lastRepAt = t;
-      tracker.reps.push(rep);
-      result.repCounted = true;
-      result.rep = rep;
-      result.joint = joint;
-      result.angle = Math.round(read.angle);
+    }
+    return repFeatures(tracker.frames, from, rep.at);
+  };
+  // A rep that doesn't move like this exercise isn't counted. A few in a short time that clearly look
+  // like another lift, or a steady run that clearly isn't this one, are reported once as a mismatch
+  const noteOffPattern = (seen, reason, rep = null, feats = null) => {
+    if (reason === "stepping" || seen?.key === "stepping") return;
+    // Only a real attempt counts towards speaking up: a clear look-alike, or a rep with the body or
+    // hands properly moving for most of a second. Tracking noise gets rejected without a word.
+    const real = seen?.key || (rep && feats && (rep.outMs || 0) + (rep.backMs || 0) >= 700
+      && (Math.max(feats.hipDown, feats.hipUp, feats.shDown, feats.shUp) >= 0.25 || (feats.handTravel ?? 0) >= 0.4));
+    if (!real) return;
+    tracker.offPattern = (tracker.offPattern || []).filter((o) => t - o.t < MISMATCH_WINDOW_MS);
+    tracker.offPattern.push({ t, key: seen?.key || null, label: seen?.label || null });
+    if (tracker.lastMismatchAt && t - tracker.lastMismatchAt < MISMATCH_REPEAT_MS) return;
+    // Reps of the chosen lift are still counting, so these are stray movements, not the wrong lift
+    if (tracker.lastRepAt && t - tracker.lastRepAt < 8000) return;
+    const counts = {};
+    for (const o of tracker.offPattern) if (o.key) counts[o.key] = (counts[o.key] || 0) + 1;
+    const top = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
+    const sure = tracker.offPattern.length >= 3 && top && top[1] >= 2 ? tracker.offPattern.find((o) => o.key === top[0]) : null;
+    // With no clear look-alike, only speak up for a steady run of reps (a set), so a drink or a
+    // stretch between sets never gets called out
+    const gaps = tracker.offPattern.slice(1).map((o, i) => o.t - tracker.offPattern[i].t).sort((a, b) => a - b);
+    const steady = tracker.offPattern.length >= 4 && gaps[Math.floor(gaps.length / 2)] <= 5000;
+    if (!sure && !steady) return;
+    tracker.lastMismatchAt = t;
+    result.mismatch = { reason: "movement", looksLike: sure?.label || null, key: sure?.key || null };
+  };
+  const offPattern = (rep) => {
+    if (!tracker.family) return false;
+    const feats = repWindow(rep);
+    const verdict = checkRep(tracker.family, feats, { exerciseName: tracker.exerciseName, rep });
+    if (verdict.ok) return false;
+    tracker.rejectedReps += 1;
+    if (Array.isArray(tracker.debug)) tracker.debug.push({ rep, verdict, feats });
+    result.rejected = verdict.reason;
+    const seen = looksLike(feats, rep);
+    noteOffPattern(contradicts(tracker.family, seen) ? seen : null, verdict.reason, rep, feats);
+    return true;
+  };
+
+  const countRep = (rep, joint, angle) => {
+    // One-sided and alternating lifts: compare like with like (every other rep is the same leg forward)
+    const n = tracker.reps.length;
+    const peers = tracker.sides ? tracker.reps.filter((r, i) => (n - i) % 2 === 0) : tracker.reps;
+    const best = peers.reduce((m, r) => Math.max(m, r.rom), 0);
+    rep.partial = peers.length >= 1 && rep.rom < Math.max(best, rep.rom) * PARTIAL_ROM_RATIO;
+    tracker.repCount += 1;
+    tracker.lastRepAt = t;
+    tracker.reps.push(rep);
+    result.repCounted = true;
+    result.rep = rep;
+    result.joint = joint;
+    result.angle = Math.round(angle);
+  };
+
+  if (tracker.sides) {
+    // Each side on its own; the first side to finish a rep counts it (both sides of a split squat
+    // finish together, so the minRepMs gap keeps that to one)
+    for (const read of jointAngleSides(landmarks, tracker.joint, aspect)) {
+      sawJoint = true;
+      const key = `${tracker.joint}:${read.side}`;
+      const cycle = tracker.cycles[key];
+      if (!cycle) continue;
+      const rep = updateCycle(cycle, read.angle, t);
+      if (result.angle == null || cycle.state === "away") { result.angle = Math.round(read.angle); mainKey = key; }
+      if (cycle.state === "away" && !tracker.firstMoveAt) tracker.firstMoveAt = t;
+      if (rep && !result.repCounted && walkedPast(rep)) {
+        tracker.walkPastRejected += 1;
+        result.walkPast = true;
+        continue;
+      }
+      if (rep && !result.repCounted && t - tracker.lastRepAt >= tracker.minRepMs && offPattern(rep)) continue;
+      if (rep && !result.repCounted && t - tracker.lastRepAt >= tracker.minRepMs) {
+        rep.side = read.side;
+        countRep(rep, tracker.joint, read.angle);
+        mainKey = key;
+      }
+    }
+  } else {
+    const active = tracker.joint ? [tracker.joint] : Object.keys(tracker.cycles);
+    for (const joint of active) {
+      const read = jointAngle(landmarks, joint, aspect);
+      if (!read) continue;
+      sawJoint = true;
+      const cycle = tracker.cycles[joint];
+      if (!cycle) continue;
+      const rep = updateCycle(cycle, read.angle, t);
+      if (joint === (tracker.joint || active[0])) result.angle = Math.round(read.angle);
+      if (cycle.state === "away" && !tracker.firstMoveAt) tracker.firstMoveAt = t;
+
+      if (rep && !result.repCounted) {
+        if (t - tracker.lastRepAt < tracker.minRepMs) continue;
+        if (walkedPast(rep)) {
+          tracker.walkPastRejected += 1;
+          result.walkPast = true;
+          continue;
+        }
+        if (offPattern(rep)) continue;
+        if (!tracker.joint) {
+          // Auto mode: lock onto the first joint that completes a clean rep
+          tracker.joint = joint;
+          Object.keys(tracker.cycles).forEach((j) => { if (j !== joint) delete tracker.cycles[j]; });
+        }
+        countRep(rep, joint, read.angle);
+      }
     }
   }
 
-  if (sawJoint) {
-    tracker.lastSeenAt = t;
-    result.tracking = true;
+  // The other joints: a full cycle there while this exercise's joint sat still is a different lift
+  for (const [joint, cycle] of Object.entries(tracker.shadows || {})) {
+    const read = jointAngle(landmarks, joint, aspect);
+    if (!read) continue;
+    const rep = updateCycle(cycle, read.angle, t);
+    if (!rep) continue;
+    const from = rep.at - (rep.outMs || 0) - (rep.backMs || 0);
+    if (tracker.lastRepAt >= from || result.repCounted) continue;
+    const seen = looksLike(repWindow(rep), rep);
+    if (contradicts(tracker.family, seen)) noteOffPattern(seen, "movement");
   }
+
+  if (sawJoint || torsoVisible(landmarks)) tracker.lastSeenAt = t;
+  if (sawJoint) result.tracking = true;
   result.repCount = tracker.repCount;
   result.joint = tracker.joint;
-  const mainCycle = tracker.cycles[tracker.joint || Object.keys(tracker.cycles)[0]];
+  const mainCycle = tracker.cycles[mainKey || tracker.joint || Object.keys(tracker.cycles)[0]];
   result.movementPhase = sawJoint ? cyclePhase(mainCycle) : "unknown";
   result.activity = getPoseActivity(tracker, t);
   return result;
@@ -336,7 +667,9 @@ export function getPoseActivity(tracker, t = Date.now()) {
   if (!tracker) return "absent";
   if (!tracker.lastSeenAt || t - tracker.lastSeenAt > ABSENT_AFTER_MS) return "absent";
   const cycles = Object.values(tracker.cycles || {});
-  const moving = cycles.some((c) => c.state === "away");
+  // Mid-rep only while the rep is still going somewhere; one stray angle jump after the set
+  // used to hold it open until the 12 s timeout, so the rest timer started late
+  const moving = cycles.some((c) => c.state === "away" && t - (c.progressAt || c.extremeAt || 0) < 4000);
   if (moving && tracker.repCount > 0) return "exercising";
   if (tracker.lastRepAt && t - tracker.lastRepAt < restAfterMsFor(tracker)) return "exercising";
   return "resting";

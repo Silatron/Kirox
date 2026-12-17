@@ -4,10 +4,11 @@ import { useEffect, useRef, useState } from "react";
 import { WebView } from "react-native-webview";
 import { saveCoachAudioSettings } from "./coachAudioStore";
 import { speakListenNow } from "./coachAudioEngine";
-import { getCamConfig, saveGymMonitorSettings, saveGymMonitorState } from "./gymMonitorStore";
+import { getCamConfig, photosToAiAllowed, saveGymMonitorSettings, saveGymMonitorState } from "./gymMonitorStore";
 import { reolinkLogin, reolinkSnap, reolinkLiveHtml } from "../lib/reolinkClient";
 import { identifyExerciseFromImage } from "./aiHelper";
 import PoseCameraView from "./liveCoach/PoseCameraView";
+import { needsSideOnCamera } from "../lib/formFrames";
 
 const AUDIO_MODES = ["muted", "listen_now", "rest_alerts", "safety_only", "full_coach"];
 const AUDIO_MODE_LABELS = {
@@ -59,6 +60,7 @@ export default function GymMonitorPanel({
   cameraLoad,
   onConfirmCameraLoad,
   onDismissCameraLoad,
+  onReviewPhotoConsent,
 }) {
   // (hidden-panel check moved below the hooks — returning before them crashes React)
 
@@ -73,6 +75,7 @@ export default function GymMonitorPanel({
   const AMBER   = theme.orange;
 
   const monEnabled    = !!gymMonitorSettings?.enabled;
+  const photosOn      = photosToAiAllowed(gymMonitorSettings);
   const cameraSource  = gymMonitorSettings?.cameraSource || "device";
   const isIpCam       = cameraSource === "ip_camera";
   // On-device body tracking unless turned off or the WebView camera itself failed
@@ -106,6 +109,9 @@ export default function GymMonitorPanel({
   const detectTimer        = useRef(null);
   const detectBusy         = useRef(false);
   const switchConfirmCount = useRef(0);
+  const detectFails        = useRef(0);
+  const detectAgree        = useRef(0);
+  const previewRelogin     = useRef(false);
 
   // ── Debug state ───────────────────────────────────────────────────────────
   const [lastSnapTime,   setLastSnapTime]   = useState(null);
@@ -136,7 +142,7 @@ export default function GymMonitorPanel({
 
   // Exercise identification loop — every 5s while a set is in progress
   useEffect(() => {
-    if (!isIpCam || !monEnabled || monitorPhase !== "exercising" || autoRestActive) {
+    if (!isIpCam || !monEnabled || !photosOn || monitorPhase !== "exercising" || autoRestActive) {
       clearTimeout(detectTimer.current);
       return;
     }
@@ -146,7 +152,7 @@ export default function GymMonitorPanel({
       detectBusy.current = true;
       try {
         if (!detectTokenRef.current) detectTokenRef.current = await reolinkLogin(camConfig);
-        const { base64 } = await reolinkSnap(detectTokenRef.current, camConfig, "detect");
+        const { base64 } = await reolinkSnap(detectTokenRef.current, camConfig, "detect", { small: true });
         setLastSnapTime(new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }));
         const names = Array.isArray(sessionExercises) ? sessionExercises.map(e => e.name || e) : [];
         const result = await identifyExerciseFromImage({ base64, exerciseNames: names });
@@ -165,7 +171,12 @@ export default function GymMonitorPanel({
             setSwitchSuggestion(null);
           }
         }
+        detectFails.current = 0;
+        detectAgree.current = result?.exercise && currentExerciseName && result.exercise.toLowerCase() === currentExerciseName.toLowerCase()
+          ? detectAgree.current + 1
+          : 0;
       } catch (e) {
+        detectFails.current += 1;
         if (e?.message === "auth_expired") {
           detectTokenRef.current = null;
           try { detectTokenRef.current = await reolinkLogin(camConfig); } catch {}
@@ -173,12 +184,17 @@ export default function GymMonitorPanel({
         if (!cancelled) setDetectErrorCount(n => n + 1);
       } finally {
         detectBusy.current = false;
-        if (!cancelled) detectTimer.current = setTimeout(identify, 5000);
+        // Back off when the camera or AI keeps failing, and check less often once the exercise is confirmed
+        const delay = detectFails.current
+          ? Math.min(30000, 5000 * 2 ** Math.min(detectFails.current, 3))
+          : detectAgree.current >= 2 ? 15000 : 5000;
+        if (!cancelled) detectTimer.current = setTimeout(identify, delay);
       }
     }
+    detectAgree.current = 0;
     identify();
     return () => { cancelled = true; clearTimeout(detectTimer.current); };
-  }, [isIpCam, monEnabled, monitorPhase, autoRestActive, currentExerciseName]);
+  }, [isIpCam, monEnabled, photosOn, monitorPhase, autoRestActive, currentExerciseName]);
 
   // ── Save camera settings ──────────────────────────────────────────────────
   async function saveCameraSettings() {
@@ -291,11 +307,12 @@ export default function GymMonitorPanel({
         </Text>
       </TouchableOpacity>
 
-      {open && (
+      {/* Camera stays on while monitoring even when the panel is hidden — hiding it used to switch the camera off mid-set */}
+      {(open || monEnabled) && (
         <View>
           {/* ── Camera view (only when monitoring is on) ── */}
           {monEnabled && (
-            <View style={{ position: "relative", backgroundColor: "#000", marginHorizontal: 14, borderRadius: 14, overflow: "hidden", marginBottom: 14 }}>
+            <View style={[{ position: "relative", backgroundColor: "#000", marginHorizontal: 14, borderRadius: 14, overflow: "hidden", marginBottom: 14 }, !open && { width: 168, alignSelf: "flex-end" }]}>
               {isIpCam ? (
                 !camConfigured ? (
                   <View style={{ width: "100%", aspectRatio: 4 / 3, alignItems: "center", justifyContent: "center", padding: 16 }}>
@@ -320,6 +337,15 @@ export default function GymMonitorPanel({
                     originWhitelist={["*"]}
                     mixedContentMode="always"
                     javaScriptEnabled={true}
+                    onMessage={(ev) => {
+                      // The preview's token expired: log in again once and reload it
+                      if (ev?.nativeEvent?.data !== "expired" || previewRelogin.current) return;
+                      previewRelogin.current = true;
+                      reolinkLogin(camConfig)
+                        .then(t => { setCamToken(t); detectTokenRef.current = t; setCamError(null); })
+                        .catch(err => setCamError(err?.message || "Login failed"))
+                        .finally(() => { setTimeout(() => { previewRelogin.current = false; }, 10000); });
+                    }}
                   />
                 )
               ) : (
@@ -348,12 +374,22 @@ export default function GymMonitorPanel({
               )}
 
               {/* Body tracking status — bottom left while loading / unavailable */}
-              {!isIpCam && usePoseCamera && poseStatus && poseStatus.stage !== "ready" && poseStatus.stage !== "camera_ready" && (
+              {open && !isIpCam && usePoseCamera && poseStatus && poseStatus.stage !== "ready" && poseStatus.stage !== "camera_ready" && (
                 <View style={{ position: "absolute", bottom: 8, left: 8, right: 8, backgroundColor: "rgba(0,0,0,0.7)", borderRadius: 10, paddingVertical: 5, paddingHorizontal: 10 }}>
                   <Text style={{ color: poseStatus.stage === "error" ? AMBER : PRIMARY, fontSize: 11, fontWeight: "800" }} numberOfLines={2}>
                     {poseStatus.stage === "error"
                       ? `Body tracking off — using photo checks. ${poseStatus.message || ""}`
                       : poseStatus.message || "Loading body tracking…"}
+                  </Text>
+                </View>
+              )}
+
+              {/* Hinges only count side-on: from the front the hip angle barely changes */}
+              {open && !isIpCam && monitorPhase !== "exercising" && needsSideOnCamera(currentExerciseName)
+                && (!usePoseCamera || !poseStatus || poseStatus.stage === "ready" || poseStatus.stage === "camera_ready") && (
+                <View style={{ position: "absolute", bottom: 8, left: 8, right: 8, backgroundColor: "rgba(0,0,0,0.75)", borderRadius: 10, paddingVertical: 6, paddingHorizontal: 10 }}>
+                  <Text style={{ color: AMBER, fontSize: 12, fontWeight: "800" }} numberOfLines={2}>
+                    Film this one side-on: phone about hip height, 2 to 3 m away, whole body in view.
                   </Text>
                 </View>
               )}
@@ -376,7 +412,7 @@ export default function GymMonitorPanel({
               )}
 
               {/* Live rep phase — top center when set active */}
-              {!isAnalyzing && monitorPhase === "exercising" && !!(livePhaseLabel || gymMonitorState?.livePhase) && (
+              {open && !isAnalyzing && monitorPhase === "exercising" && !!(livePhaseLabel || gymMonitorState?.livePhase) && (
                 <View style={{
                   position: "absolute", top: 10, alignSelf: "center", left: "35%", right: "35%",
                   backgroundColor: "rgba(0,0,0,0.65)",
@@ -396,14 +432,14 @@ export default function GymMonitorPanel({
               )}
 
               {/* Latest cue — bottom */}
-              {!isAnalyzing && gymMonitorState?.lastCue ? (
+              {open && !isAnalyzing && gymMonitorState?.lastCue ? (
                 <View style={{ position: "absolute", bottom: 0, left: 0, right: 0, backgroundColor: "rgba(0,0,0,0.72)", padding: 10 }}>
                   <Text style={{ color: TEXT, fontSize: 13, fontWeight: "700" }} numberOfLines={2}>{gymMonitorState.lastCue}</Text>
                 </View>
               ) : null}
 
               {/* Snapshot now */}
-              {!isAnalyzing && !!onSnapshotNow && cameraReady && (
+              {open && !isAnalyzing && !!onSnapshotNow && cameraReady && (
                 <TouchableOpacity
                   onPress={onSnapshotNow}
                   style={{ position: "absolute", top: 10, right: 10, backgroundColor: PRIMARY + "DD", paddingVertical: 6, paddingHorizontal: 12, borderRadius: 20 }}
@@ -413,7 +449,7 @@ export default function GymMonitorPanel({
               )}
 
               {/* Ki sees overlay — bottom right */}
-              {!!detectedExercise && !isAnalyzing && (
+              {open && !!detectedExercise && !isAnalyzing && (
                 <View style={{
                   position: "absolute", bottom: gymMonitorState?.lastCue ? 52 : 8, right: 8,
                   backgroundColor: "rgba(0,0,0,0.75)", borderRadius: 10, paddingVertical: 5, paddingHorizontal: 10, maxWidth: "60%",
@@ -426,7 +462,7 @@ export default function GymMonitorPanel({
               )}
 
               {/* Exercise switch banner */}
-              {!!switchSuggestion && (
+              {open && !!switchSuggestion && (
                 <View style={{
                   position: "absolute", top: 44, left: 8, right: 8,
                   backgroundColor: AMBER + "EE", borderRadius: 10, paddingVertical: 7, paddingHorizontal: 12,
@@ -441,6 +477,7 @@ export default function GymMonitorPanel({
             </View>
           )}
 
+          {open && (
           <View style={{ padding: 14, paddingTop: 0, gap: 10 }}>
 
             {/* ── Camera weight read ── */}
@@ -768,6 +805,34 @@ export default function GymMonitorPanel({
               </View>
             )}
 
+            {/* ── Photos to the AI (asked once on the consent screen) ── */}
+            <TouchableOpacity
+              style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10, paddingHorizontal: 12, backgroundColor: CARD2, borderRadius: 12, borderWidth: 1, borderColor: !photosOn && isIpCam ? AMBER + "88" : BORDER }}
+              onPress={async () => {
+                if (!photosOn) {
+                  onReviewPhotoConsent?.();
+                  return;
+                }
+                const patch = { photoConsent: "no", photoConsentAt: new Date().toISOString() };
+                const saved = await saveGymMonitorSettings(patch).catch(() => null);
+                if (saved) setGymMonitorSettings(saved);
+                else setGymMonitorSettings(p => ({ ...(p || {}), ...patch }));
+              }}
+              activeOpacity={0.85}
+            >
+              <View style={{ flex: 1 }}>
+                <Text style={{ color: TEXT, fontSize: 12, fontWeight: "900" }}>Photos to the AI: {photosOn ? "on" : "off"}</Text>
+                <Text style={{ color: !photosOn && isIpCam ? AMBER : MUTED, fontSize: 11, fontWeight: "700", marginTop: 2 }}>
+                  {photosOn
+                    ? "Form checks and weight reads use photos from your sets."
+                    : isIpCam
+                      ? "The IP camera can't follow your sets without this. The phone camera counts reps on the phone."
+                      : "Reps are counted on the phone. No form checks or weight reads."}
+                </Text>
+              </View>
+              <Text style={{ color: PRIMARY, fontSize: 12, fontWeight: "900" }}>{photosOn ? "Turn off" : "Review"}</Text>
+            </TouchableOpacity>
+
             {/* ── Debug panel ── */}
             <TouchableOpacity onPress={() => setDebugOpen(o => !o)} style={{ paddingVertical: 6 }}>
               <Text style={{ color: MUTED, fontSize: 10, fontWeight: "800", letterSpacing: 0.6 }}>
@@ -795,6 +860,7 @@ export default function GymMonitorPanel({
               </View>
             )}
           </View>
+          )}
         </View>
       )}
     </View>

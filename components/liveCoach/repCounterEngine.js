@@ -53,12 +53,14 @@ function confidenceScore(value = "medium") {
 export function suggestMinRepMs(exerciseName = "") {
   const n = cleanText(exerciseName);
   if (!n) return 1000;
-  if (/\b(deadlift|rdl|good morning|hip hinge)\b/.test(n)) return 1600;
-  if (/\b(squat|leg press|lunge|split squat|step.?up)\b/.test(n)) return 1400;
-  if (/\b(bench|press|ohp|overhead|shoulder press|military)\b/.test(n)) return 1200;
-  if (/\b(row|pull.?up|chin.?up|pulldown|lat)\b/.test(n)) return 1100;
-  if (/\b(curl|extension|raise|fly|kickback|pushdown)\b/.test(n)) return 800;
-  if (/\b(calf|shrug|wrist)\b/.test(n)) return 700;
+  // Plurals too ("Back Squats", "Deadlifts", "Pull-ups", "Bicep Curls")
+  const P = "(?:e?s)?\\b";
+  if (new RegExp(`\\b(deadlift|rdl|good morning|hip hinge)${P}`).test(n)) return 1600;
+  if (new RegExp(`\\b(squat|leg press|lunge|split squat|step.?up)${P}`).test(n)) return 1400;
+  if (new RegExp(`\\b(bench|press|ohp|overhead|shoulder press|military)${P}`).test(n)) return 1200;
+  if (new RegExp(`\\b(row|pull.?up|chin.?up|pulldown|lat)${P}`).test(n)) return 1100;
+  if (new RegExp(`\\b(curl|extension|raise|fly|kickback|pushdown)${P}`).test(n)) return 800;
+  if (new RegExp(`\\b(calf|calves|shrug|wrist)${P}`).test(n)) return 700;
   return 1000;
 }
 
@@ -548,12 +550,44 @@ export function processPoseLandmarks(counter, landmarks = [], meta = {}) {
     rep: r.rep,
     joint: r.joint,
     angle: r.angle,
+    // A movement that doesn't match the chosen exercise: { looksLike, key } once in a while
+    mismatch: r.mismatch || null,
   };
 }
 
 /** True while on-device pose frames are arriving. */
 export function isPoseLive(counter, nowMs = Date.now()) {
   return !!counter?.lastPoseAt && nowMs - counter.lastPoseAt < POSE_FRESH_MS;
+}
+
+/**
+ * Take back the earliest pose rep (e.g. a held first "rep" that turned out to be a fidget).
+ * Returns the new count.
+ */
+export function dropFirstPoseRep(counter) {
+  const pose = counter?.pose;
+  if (!pose?.reps?.length) return counter?.repCount || 0;
+  pose.reps.shift();
+  pose.repCount = Math.max(0, (pose.repCount || 0) - 1);
+  counter.repCount = Math.max(0, (Number(counter.repCount) || 0) - 1);
+  return counter.repCount;
+}
+
+/**
+ * At the end of a set: take back a last pose rep that was much bigger than the rest — putting the
+ * bar or dumbbells down to the floor, not a rep. Returns the new count.
+ */
+export function dropPutDownPoseRep(counter) {
+  const pose = counter?.pose;
+  const reps = pose?.reps || [];
+  if (reps.length < 3) return counter?.repCount || 0;
+  const others = reps.slice(0, -1).map((r) => r.rom).sort((a, b) => a - b);
+  const median = others[Math.floor(others.length / 2)];
+  if (!(median > 0) || reps[reps.length - 1].rom <= median * 1.3) return counter.repCount;
+  reps.pop();
+  pose.repCount = Math.max(0, (pose.repCount || 0) - 1);
+  counter.repCount = Math.max(0, (Number(counter.repCount) || 0) - 1);
+  return counter.repCount;
 }
 
 /** Range-of-motion / tempo summary for the current set (pose only). */
