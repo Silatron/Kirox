@@ -14,6 +14,7 @@
  *
  * Ref (same shape the monitor already uses):
  *   takePictureAsync({ quality, maxWidth }) → { base64, width, height }
+ *   resume()  — call when the app returns to the front
  *   captureAtAsync({ t, quality }) → { base64, width, height, t }  (recent frame nearest pose time t)
  */
 
@@ -62,20 +63,48 @@ const PoseCameraView = forwardRef(function PoseCameraView(
     readyRef.current = false;
   }, [html]);
 
+  // If the camera page never starts (old WebView, script failed to load), say so instead of
+  // leaving the coach silently dead, so the panel can fall back to photo checks
+  const heardRef = useRef(false);
   useEffect(() => {
+    heardRef.current = false;
+    const id = setTimeout(() => {
+      if (!heardRef.current) onStatusRef.current?.({ stage: "error", message: "Camera unavailable: the camera page did not start" });
+    }, 20000);
+    return () => clearTimeout(id);
+  }, [html, renderGen]);
+
+  const activeRef = useRef(active);
+  useEffect(() => {
+    activeRef.current = active;
     webRef.current?.injectJavaScript(`window.kxSetActive && window.kxSetActive(${active ? "true" : "false"}); true;`);
   }, [active]);
 
-  // Fail any captures still waiting when the view goes away
-  useEffect(() => () => {
+  const failPending = (reason) => {
     Object.values(pendingRef.current).forEach((p) => {
       clearTimeout(p.timer);
-      p.reject(new Error("Camera closed."));
+      p.reject(new Error(reason));
     });
     pendingRef.current = {};
-  }, []);
+  };
+
+  // The web page was killed (Android renderer gone, iOS content process ended under memory
+  // pressure): load it again instead of leaving a blank, silent camera
+  const handleProcessGone = () => {
+    readyRef.current = false;
+    failPending("Camera restarting.");
+    onStatusRef.current?.({ stage: "camera", message: "Restarting camera…" });
+    setRenderGen((g) => g + 1);
+  };
+
+  // Fail any captures still waiting when the view goes away
+  useEffect(() => () => failPending("Camera closed."), []);
 
   useImperativeHandle(ref, () => ({
+    // App back in front: restart a dead or frozen camera, retry body tracking if it never loaded
+    resume: () => {
+      webRef.current?.injectJavaScript("window.kxResume && window.kxResume(); true;");
+    },
     takePictureAsync: ({ quality = 0.6, maxWidth = 960 } = {}) =>
       new Promise((resolve, reject) => {
         if (!webRef.current || !readyRef.current) {
@@ -114,6 +143,7 @@ const PoseCameraView = forwardRef(function PoseCameraView(
   const handleMessage = useCallback((event) => {
     let msg;
     try { msg = JSON.parse(event?.nativeEvent?.data || "{}"); } catch { return; }
+    heardRef.current = true;
 
     if (msg.type === "pose") {
       const width = Number(msg.w) || 0;
@@ -142,6 +172,8 @@ const PoseCameraView = forwardRef(function PoseCameraView(
       if (msg.stage === "camera_ready" && !readyRef.current) {
         readyRef.current = true;
         onReadyRef.current?.();
+        // A pause sent before the page loaded was lost
+        if (!activeRef.current) webRef.current?.injectJavaScript("window.kxSetActive && window.kxSetActive(false); true;");
       }
       onStatusRef.current?.({ stage: msg.stage, message: msg.message || "", delegate: msg.delegate || null });
     }
@@ -165,11 +197,8 @@ const PoseCameraView = forwardRef(function PoseCameraView(
       androidLayerType="hardware"
       onMessage={handleMessage}
       onError={(e) => onStatusRef.current?.({ stage: "error", message: e?.nativeEvent?.description || "WebView error" })}
-      onRenderProcessGone={() => {
-        readyRef.current = false;
-        onStatusRef.current?.({ stage: "camera", message: "Restarting camera…" });
-        setRenderGen((g) => g + 1);
-      }}
+      onRenderProcessGone={handleProcessGone}
+      onContentProcessDidTerminate={handleProcessGone}
     />
   );
 });

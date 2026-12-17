@@ -107,6 +107,9 @@ export default function GymMonitorPanel({
   const detectTimer        = useRef(null);
   const detectBusy         = useRef(false);
   const switchConfirmCount = useRef(0);
+  const detectFails        = useRef(0);
+  const detectAgree        = useRef(0);
+  const previewRelogin     = useRef(false);
 
   // ── Debug state ───────────────────────────────────────────────────────────
   const [lastSnapTime,   setLastSnapTime]   = useState(null);
@@ -147,7 +150,7 @@ export default function GymMonitorPanel({
       detectBusy.current = true;
       try {
         if (!detectTokenRef.current) detectTokenRef.current = await reolinkLogin(camConfig);
-        const { base64 } = await reolinkSnap(detectTokenRef.current, camConfig, "detect");
+        const { base64 } = await reolinkSnap(detectTokenRef.current, camConfig, "detect", { small: true });
         setLastSnapTime(new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }));
         const names = Array.isArray(sessionExercises) ? sessionExercises.map(e => e.name || e) : [];
         const result = await identifyExerciseFromImage({ base64, exerciseNames: names });
@@ -166,7 +169,12 @@ export default function GymMonitorPanel({
             setSwitchSuggestion(null);
           }
         }
+        detectFails.current = 0;
+        detectAgree.current = result?.exercise && currentExerciseName && result.exercise.toLowerCase() === currentExerciseName.toLowerCase()
+          ? detectAgree.current + 1
+          : 0;
       } catch (e) {
+        detectFails.current += 1;
         if (e?.message === "auth_expired") {
           detectTokenRef.current = null;
           try { detectTokenRef.current = await reolinkLogin(camConfig); } catch {}
@@ -174,9 +182,14 @@ export default function GymMonitorPanel({
         if (!cancelled) setDetectErrorCount(n => n + 1);
       } finally {
         detectBusy.current = false;
-        if (!cancelled) detectTimer.current = setTimeout(identify, 5000);
+        // Back off when the camera or AI keeps failing, and check less often once the exercise is confirmed
+        const delay = detectFails.current
+          ? Math.min(30000, 5000 * 2 ** Math.min(detectFails.current, 3))
+          : detectAgree.current >= 2 ? 15000 : 5000;
+        if (!cancelled) detectTimer.current = setTimeout(identify, delay);
       }
     }
+    detectAgree.current = 0;
     identify();
     return () => { cancelled = true; clearTimeout(detectTimer.current); };
   }, [isIpCam, monEnabled, monitorPhase, autoRestActive, currentExerciseName]);
@@ -322,6 +335,15 @@ export default function GymMonitorPanel({
                     originWhitelist={["*"]}
                     mixedContentMode="always"
                     javaScriptEnabled={true}
+                    onMessage={(ev) => {
+                      // The preview's token expired: log in again once and reload it
+                      if (ev?.nativeEvent?.data !== "expired" || previewRelogin.current) return;
+                      previewRelogin.current = true;
+                      reolinkLogin(camConfig)
+                        .then(t => { setCamToken(t); detectTokenRef.current = t; setCamError(null); })
+                        .catch(err => setCamError(err?.message || "Login failed"))
+                        .finally(() => { setTimeout(() => { previewRelogin.current = false; }, 10000); });
+                    }}
                   />
                 )
               ) : (

@@ -66,11 +66,11 @@ export default function BodyScanCaptureModal({ visible, angle = "front", onCaptu
     if (!cfg) throw new Error("Camera not configured");
     try {
       if (!tokenRef.current) tokenRef.current = await reolinkLogin(cfg);
-      return await reolinkSnap(tokenRef.current, cfg, `bscan_${angle}`);
+      return await reolinkSnap(tokenRef.current, cfg, `bscan_${angle}`, { keep: true });
     } catch (e) {
       if (e?.message === "auth_expired") {
         tokenRef.current = await reolinkLogin(cfg);
-        return reolinkSnap(tokenRef.current, cfg, `bscan_${angle}`);
+        return reolinkSnap(tokenRef.current, cfg, `bscan_${angle}`, { keep: true });
       }
       throw e;
     }

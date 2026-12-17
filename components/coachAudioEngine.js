@@ -11,6 +11,7 @@ function truncate(text, maxLen = 120) {
   const s = String(text || "")
     .replace(/\s*\(\d+x\)/gi, "")
     .replace(/[×·•|]/g, " ")
+    .replace(/(\d)\s*[-–]\s*(\d)/g, "$1 to $2")
     .replace(/\s+/g, " ")
     .trim();
   if (s.length <= maxLen) return s;
@@ -48,10 +49,16 @@ export function shouldSpeakForEvent(settings, eventType) {
 
 // A safety cue ("rack it") or the rest read-out isn't cut off by the next count or cue for this long
 let protectedUntil = 0;
+// Estimated end of everything said or queued (native speak() queues; stop() clears the queue)
+let busyUntil = 0;
+function estimateMs(text, rate) {
+  return 300 + (String(text).split(/\s+/).filter(Boolean).length / (2.6 * (rate || 1))) * 1000;
+}
 
 /** Stop anything the coach is saying (workout finished / screen closed). */
 export function stopCoachSpeech() {
   protectedUntil = 0;
+  busyUntil = 0;
   try { Speech.stop(); } catch {}
 }
 
@@ -70,15 +77,22 @@ export async function speakCoach(text, options = {}) {
   const now = Date.now();
   const isProtected = now < protectedUntil;
 
+  // A count never waits or cuts in: skip it while anything is still being said
+  if (options.priority === "count" && now < busyUntil) return;
   if (isProtected && options.priority !== "safety" && !options.queue) {
-    // Something more important is still being said: drop a rep count, queue anything else
-    if (options.priority === "count") return;
+    // An in-set cue is stale a second later: drop it rather than say it late
+    if (options.priority === "cue") return;
     options = { ...options, queue: true };
   }
   if (!options.queue) {
     try { Speech.stop(); } catch {}
+    busyUntil = now;
   }
-  if (options.protectMs) protectedUntil = Math.max(protectedUntil, now + options.protectMs);
+  const start = options.queue ? Math.max(now, busyUntil) : now;
+  busyUntil = start + estimateMs(s, rate);
+  // protectMs: "line" = don't let a count/cue cut this line until it has been said
+  if (options.protectMs === "line") protectedUntil = Math.max(protectedUntil, busyUntil);
+  else if (options.protectMs) protectedUntil = Math.max(protectedUntil, now + options.protectMs);
 
   try {
     Speech.speak(s, { language: "en", rate, pitch });
@@ -100,7 +114,7 @@ export async function speakInSetCue(text, priority = "cue") {
     rate: Math.max(0.95, settings?.voiceRate ?? 0.9),
     priority,
     // A cue ("Get to six, then keep going") isn't cut off by the next rep's count on fast lifts
-    protectMs: priority === "safety" ? 3500 : priority === "cue" ? 1800 : 0,
+    protectMs: priority === "count" ? 0 : "line",
   });
 }
 
@@ -121,11 +135,12 @@ export async function speakRestStarted(seconds, cue = "", lead = "", nextSet = "
   const sec = Number(seconds) || 0;
   const logged = options.logged !== false;
   // lead = live set read-out ("Set done: 8 reps, about RPE 8…") when the camera tracked the set
+  const restBit = options.noRest || !sec ? "" : ` Rest ${restWords(sec)}.`;
   let text = lead
-    ? `${truncate(lead, 110)} Rest ${restWords(sec)}.`
-    : `${logged ? "Set logged. " : ""}Rest ${restWords(sec)}.`;
+    ? `${truncate(lead, 110)}${restBit}`
+    : `${logged ? "Set logged." : ""}${restBit}`.trim();
   // nextSet = adjusted load for the next set ("Next set 65 kilos.")
-  if (nextSet) text += ` ${truncate(nextSet, 80)}`;
+  if (nextSet) text += ` ${truncate(nextSet, 220)}`;
 
   // The next set's cue isn't added here: the form debrief gives it a few seconds later, and "Ready"
   // repeats it once. Saying it here too meant the same cue up to four times per rest.
@@ -135,8 +150,8 @@ export async function speakRestStarted(seconds, cue = "", lead = "", nextSet = "
   await speakCoach(text, {
     rate: settings?.voiceRate ?? 0.9,
     pitch: settings?.voicePitch ?? 1.0,
-    maxLen: 260,
-    protectMs: 6000,
+    maxLen: 360,
+    protectMs: "line",
   });
 }
 
@@ -174,6 +189,7 @@ export async function speakRestReady(cue = "", options = {}) {
   await speakCoach(text, {
     rate: settings?.voiceRate ?? 0.9,
     pitch: settings?.voicePitch ?? 1.0,
+    queue: true,
   });
 }
 
@@ -188,13 +204,21 @@ export async function speakRestWarning(text = "Ten seconds.") {
   });
 }
 
+/** Safety call from the form check during the rest: plays in every mode but muted, waits for the read-out. */
+export async function speakSafetyDebrief(text = "") {
+  const settings = await loadCoachAudioSettings().catch(() => null);
+  if (!text || !shouldSpeakForEvent(settings, "safety")) return;
+  await speakCoach(text, { maxLen: 220, priority: "safety", queue: true, protectMs: "line",
+    rate: settings?.voiceRate ?? 0.9, pitch: settings?.voicePitch ?? 1.0 });
+}
+
 export async function speakListenNow(summary = {}) {
   const settings = await loadCoachAudioSettings().catch(() => null);
   if (!shouldSpeakForEvent(settings, "listen_now")) return;
 
   const parts = [];
 
-  if (summary.exerciseName) parts.push(String(summary.exerciseName).trim());
+  if (summary.exerciseName) parts.push(`${String(summary.exerciseName).trim().replace(/[.!?]+$/, "")}.`);
   if (summary.lastSetText) parts.push(`Last set ${summary.lastSetText}.`);
   if (summary.restRemaining > 0) parts.push(`Rest ${restWords(summary.restRemaining)} left.`);
   if (summary.cue) parts.push(`${truncate(summary.cue, 90).replace(/[.!?]+$/, "")}.`);

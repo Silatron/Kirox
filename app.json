@@ -21,7 +21,8 @@
         "UIBackgroundModes": [
           "location",
           "fetch"
-        ]
+        ],
+        "NSLocalNetworkUsageDescription": "Kirox connects to your gym camera on your Wi-Fi."
       }
     },
     "android": {

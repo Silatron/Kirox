@@ -63,6 +63,17 @@ function n(value, fallback = 0) {
   return Number.isFinite(x) ? x : fallback;
 }
 
+// The model sometimes answers "false" as a string, and !!"false" is true
+function yes(value) {
+  if (value === true) return true;
+  return /^(true|yes)$/i.test(String(value ?? "").trim());
+}
+
+function no(value) {
+  if (value === false) return true;
+  return /^(false|no)$/i.test(String(value ?? "").trim());
+}
+
 function getCandidateText(data) {
   const parts = data?.candidates?.[0]?.content?.parts;
   if (!Array.isArray(parts)) return "";
@@ -78,7 +89,10 @@ function extractJson(text) {
   const firstBrace = cleaned.indexOf("{");
   const lastBrace = cleaned.lastIndexOf("}");
   if (firstBrace >= 0 && lastBrace > firstBrace) {
-    try { return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1)); } catch {}
+    const body = cleaned.slice(firstBrace, lastBrace + 1);
+    try { return JSON.parse(body); } catch {}
+    // Trailing commas are the most common slip in model JSON
+    try { return JSON.parse(body.replace(/,\s*([}\]])/g, "$1")); } catch {}
   }
   const firstBracket = cleaned.indexOf("[");
   const lastBracket = cleaned.lastIndexOf("]");
@@ -219,7 +233,10 @@ function buildGenerationConfig({
   temperature = 0.4,
   maxOutputTokens = 2200,
 } = {}) {
-  const config = { temperature, maxOutputTokens };
+  // A model that thinks before answering spends part of this budget on thinking, so a tiny JSON
+  // budget can come back empty. The cap only limits length; short answers still cost the same.
+  const cap = responseMimeType === "application/json" ? Math.max(1024, Number(maxOutputTokens) || 0) : maxOutputTokens;
+  const config = { temperature, maxOutputTokens: cap };
   if (responseMimeType) config.responseMimeType = responseMimeType;
   return config;
 }
@@ -255,12 +272,18 @@ async function callGeminiRequest(parts, systemPrompt, options = {}) {
 
     if (!response.ok) {
       const txt = await response.text().catch(() => "");
-      throw new Error(`Gemini API error ${response.status}: ${txt || "No body returned"}`);
+      const httpErr = new Error(`Gemini API error ${response.status}: ${txt || "No body returned"}`);
+      httpErr.status = response.status;
+      throw httpErr;
     }
 
     const data = await response.json();
     const text = getCandidateText(data);
-    if (!text) throw new Error("Gemini returned an empty response.");
+    if (!text) {
+      const reason = data?.candidates?.[0]?.finishReason || data?.promptFeedback?.blockReason || "";
+      if (reason === "MAX_TOKENS") console.warn("Gemini ran out of output room before answering");
+      throw new Error(`Gemini returned an empty response.${reason ? ` (${reason})` : ""}`);
+    }
     return text;
   } catch (err) {
     const message = String(err?.message || err || "").toLowerCase();
@@ -296,12 +319,18 @@ async function callGeminiMultiTurn(contents, systemPrompt, options = {}) {
 
     if (!response.ok) {
       const txt = await response.text().catch(() => "");
-      throw new Error(`Gemini API error ${response.status}: ${txt || "No body returned"}`);
+      const httpErr = new Error(`Gemini API error ${response.status}: ${txt || "No body returned"}`);
+      httpErr.status = response.status;
+      throw httpErr;
     }
 
     const data = await response.json();
     const text = getCandidateText(data);
-    if (!text) throw new Error("Gemini returned an empty response.");
+    if (!text) {
+      const reason = data?.candidates?.[0]?.finishReason || data?.promptFeedback?.blockReason || "";
+      if (reason === "MAX_TOKENS") console.warn("Gemini ran out of output room before answering");
+      throw new Error(`Gemini returned an empty response.${reason ? ` (${reason})` : ""}`);
+    }
     return text;
   } catch (err) {
     const message = String(err?.message || err || "").toLowerCase();
@@ -1362,7 +1391,7 @@ Confidence rules:
       movementPhase,
       cue: String(parsed.cue || "").trim(),
       repEstimate,
-      safetyFlag: !!parsed.safetyFlag,
+      safetyFlag: yes(parsed.safetyFlag),
     };
   } catch {
     // failed: no answer at all (offline, signed out, limit reached), so callers can back off
@@ -1510,8 +1539,8 @@ Rules:
   // Nobody doing a rep in view (setting up, walked off, camera blocked): not form feedback.
   // An empty, cut-off or blocked reply isn't a review either — don't present it as one.
   const unclear = !json
-    || parsed?.athleteVisible === false
-    || parsed?.exerciseMatch === false
+    || no(parsed?.athleteVisible)
+    || no(parsed?.exerciseMatch)
     || (!corrections.length && !spoken && UNCLEAR_FRAME_RE.test(seen));
 
   return {
@@ -1526,9 +1555,11 @@ Rules:
     corrections: unclear ? [] : corrections,
     nextSetCue: unclear ? "" : cleanText(parsed?.nextSetCue),
     tempoNote: "",
-    safetyFlag: !unclear && !!parsed?.safetyFlag,
+    safetyFlag: !unclear && yes(parsed?.safetyFlag),
     repCount: null,
-    estimatedWeight: Number.isFinite(Number(parsed?.estimatedWeight)) && parsed?.estimatedWeight != null ? Number(parsed.estimatedWeight) : null,
+    estimatedWeight: parsed?.estimatedWeight != null && String(parsed.estimatedWeight).trim() !== "" && Number(parsed.estimatedWeight) > 0
+      ? Number(parsed.estimatedWeight)
+      : null,
     weightConfidence: ["none", "low", "medium", "high"].includes(cleanText(parsed?.weightConfidence).toLowerCase())
       ? cleanText(parsed.weightConfidence).toLowerCase()
       : "none",
@@ -1636,7 +1667,7 @@ Rules:
       : [],
     nextSetCue: cleanText(parsed?.nextSetCue),
     tempoNote: cleanText(parsed?.tempoNote),
-    safetyFlag: !!parsed?.safetyFlag,
+    safetyFlag: yes(parsed?.safetyFlag),
   };
 }
 
